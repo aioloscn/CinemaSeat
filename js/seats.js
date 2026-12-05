@@ -85,14 +85,10 @@ export class Seats {
     this.hoverAttribute.setUsage(THREE.DynamicDrawUsage);
     const hover = instancedDynamicBufferAttribute(this.hoverAttribute);
 
-    // Taken seats are darker; seats in your tickets keep a faint amber glow.
+    // Taken seats are darker.
     this.taken = new Float32Array(count);
     SEATS.forEach((seat) => (this.taken[seat.index] = isTaken(seat) ? 1 : 0));
     const taken = instancedBufferAttribute(new THREE.InstancedBufferAttribute(this.taken, 1));
-    this.ticket = new Float32Array(count);
-    this.ticketAttribute = new THREE.InstancedBufferAttribute(this.ticket, 1);
-    this.ticketAttribute.setUsage(THREE.DynamicDrawUsage);
-    const ticket = instancedDynamicBufferAttribute(this.ticketAttribute);
 
     const fabric = new THREE.MeshBasicNodeMaterial();
     fabric.colorNode = Fn(() => {
@@ -102,7 +98,7 @@ export class Seats {
       const base = mix(vec3(0.2, 0.022, 0.03), vec3(0.055, 0.03, 0.032), taken);
       const albedo = mix(base, vec3(0.36, 0.12, 0.05), hover.mul(0.6)).mul(weave).mul(attribute('ao', 'float'));
       const rim = float(1).sub(abs(dot(n, normalize(cameraPosition.sub(p)))));
-      const glow = AMBER.mul(hover.add(ticket.mul(0.35))).mul(rim.mul(rim).mul(0.8).add(0.05));
+      const glow = AMBER.mul(hover).mul(rim.mul(rim).mul(0.8).add(0.05));
       return albedo.mul(lightAt(p, n)).add(glow);
     })();
 
@@ -161,12 +157,6 @@ export class Seats {
         this.updateCushion(i);
       },
     });
-  }
-
-  setTickets(indices) {
-    this.ticket.fill(0);
-    indices.forEach((i) => (this.ticket[i] = 1));
-    this.ticketAttribute.needsUpdate = true;
   }
 
   setHovered(index) {

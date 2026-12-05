@@ -1,0 +1,658 @@
+// Config-driven Bilibili player surface consumed by the cinema HUD.
+const DEFAULT_CONFIG_URL = './videos.json';
+const BVID_RE = /BV[0-9A-Za-z]+/;
+
+export function parseMediaTime(value) {
+  if (value === null || value === undefined || value === '') return 0;
+  const number = Number(value);
+  if (Number.isFinite(number)) return Math.max(0, number);
+  const parts = String(value).trim().split(':').map(Number);
+  if (!parts.length || parts.some((part) => !Number.isFinite(part) || part < 0)) return 0;
+  return parts.reduce((total, part) => total * 60 + part, 0);
+}
+
+function bilibiliVideoId(source) {
+  const requested = String(source?.bvid || '').match(BVID_RE)?.[0];
+  if (requested) return requested;
+  return String(source?.url || '').match(BVID_RE)?.[0] || '';
+}
+
+function expandSources(config) {
+  const sources = [];
+  for (const raw of Array.isArray(config?.sources) ? config.sources : []) {
+    const platform = String(raw?.platform || 'bilibili').toLowerCase();
+    if (platform !== 'bilibili' || raw?.display === false) continue;
+    const collection = Array.isArray(raw.items) && raw.items.length > 0;
+    const items = collection ? raw.items : [null];
+    for (const item of items) {
+      if (item?.display === false) continue;
+      const bvid = bilibiliVideoId({ ...raw, ...item });
+      if (!bvid) continue;
+      const page = Math.max(1, Number(item?.page) || Number(raw.page) || 1);
+      const startSeconds = parseMediaTime(item?.startSeconds ?? item?.start ?? raw.startSeconds ?? raw.start);
+      const endValue = item?.endSeconds ?? item?.end ?? raw.endSeconds ?? raw.end;
+      const endSeconds = endValue === null || endValue === undefined || endValue === ''
+        ? null : parseMediaTime(endValue);
+      const parentTitle = String(raw.title || '').trim();
+      const itemTitle = String(item?.title || parentTitle || bvid).trim();
+      const title = collection && parentTitle && itemTitle !== parentTitle
+        ? `${parentTitle} · ${itemTitle}`
+        : itemTitle || parentTitle || bvid;
+      const collectionId = collection
+        ? String(raw.id || raw.url || raw.title || bvid)
+        : '';
+      sources.push({
+        id: String(item?.id || raw.id || bvid),
+        title,
+        itemTitle,
+        collection,
+        collectionId,
+        collectionTitle: collection ? parentTitle || bvid : '',
+        platform: 'bilibili',
+        bvid,
+        page,
+        startSeconds,
+        endSeconds,
+        sort: Number(item?.sort ?? raw.sort) || 0,
+      });
+    }
+  }
+  return sources.sort((left, right) => left.sort - right.sort || left.title.localeCompare(right.title));
+}
+
+export async function loadVideoConfig(url = DEFAULT_CONFIG_URL) {
+  const response = await fetch(url, { cache: 'no-store' });
+  if (!response.ok) throw new Error(`视频配置加载失败：HTTP ${response.status}`);
+  const config = await response.json();
+  const sources = expandSources(config);
+  if (!sources.length) throw new Error('视频配置中没有可用的 B站视频');
+  return { raw: config, sources };
+}
+
+function findDefaultIndex(config, sources) {
+  const selector = String(config.raw.defaultVideo || '').trim();
+  if (!selector) return 0;
+  if (/^\d+$/.test(selector)) {
+    const index = Number(selector);
+    return index >= 0 && index < sources.length ? index : 0;
+  }
+  const index = sources.findIndex((source) => (
+    source.id === selector || source.bvid === selector || source.title === selector
+  ));
+  return index >= 0 ? index : 0;
+}
+
+export class BilibiliPlayer {
+  constructor({ mount, configUrl = DEFAULT_CONFIG_URL, onStateChange = null, onEdge = null }) {
+    this.mount = mount;
+    this.configUrl = configUrl;
+    this.onStateChange = onStateChange;
+    this.onEdge = onEdge;
+    this.webview = null;
+    this.domReady = false;
+    this.guestReady = false;
+    this.frameReady = false;
+    this.pendingCommands = [];
+    this.lastListenerAt = 0;
+    this.lastListenerPose = null;
+    this.sources = [];
+    this.sourceIndex = 0;
+    this.preferredQuality = 0;
+    this.qualityAutoRetryKey = '';
+    this.autoplay = false;
+    this.persistenceEnabled = !globalThis.cinemaDesktop?.isSmokeTest
+      || Boolean(globalThis.cinemaDesktop?.isPersistenceTest);
+    this.persistenceReady = false;
+    this.lastSaveSignature = '';
+    this.lastSaveAt = 0;
+    this.restoredPlayback = null;
+    this.loadStartedAt = 0;
+    this.readyLatencyMs = null;
+    this.domReadyLatencyMs = null;
+    this.guestReadyLatencyMs = null;
+    this.videoAttachedLatencyMs = null;
+    this.resumeSeconds = null;
+    this.state = Object.freeze({
+      attached: false,
+      paused: true,
+      ended: false,
+      currentTime: 0,
+      duration: null,
+      muted: false,
+      volume: 1,
+      quality: null,
+      readyState: 0,
+    });
+    window.addEventListener('pagehide', () => this.flushPlaybackState());
+  }
+
+  get currentSource() {
+    return this.sources[this.sourceIndex] || null;
+  }
+
+  get playing() {
+    return Boolean(this.state.attached && !this.state.paused && !this.state.ended);
+  }
+
+  async init() {
+    const config = await loadVideoConfig(this.configUrl);
+    this.rawConfig = config.raw;
+    this.sources = config.sources;
+    let restored = null;
+    if (this.persistenceEnabled) {
+      try {
+        restored = await globalThis.cinemaDesktop?.loadPlaybackState?.();
+      } catch {}
+    }
+    const restoredIndex = restored
+      ? this.sources.findIndex((source) => (
+        source.bvid === restored.bvid && source.page === Number(restored.page)
+      ))
+      : -1;
+    this.sourceIndex = restoredIndex >= 0
+      ? restoredIndex
+      : findDefaultIndex(config, this.sources);
+    const source = this.currentSource;
+    const restoredPosition = restoredIndex >= 0
+      ? Math.max(
+        Number(source?.startSeconds) || 0,
+        Number(restored.positionSeconds) || 0,
+      )
+      : null;
+    this.restoredPlayback = restoredIndex >= 0
+      ? { ...restored, positionSeconds: restoredPosition }
+      : null;
+    this.createWebview();
+    this.loadCurrentSource({ autoplay: false, startSeconds: restoredPosition });
+    return this;
+  }
+
+  applyVideoConfig(config) {
+    const sources = expandSources(config);
+    if (!sources.length) throw new Error('视频配置中没有可用的 B站视频');
+    const current = this.currentSource;
+    const currentIndex = current
+      ? sources.findIndex((source) => source.bvid === current.bvid && source.page === current.page)
+      : -1;
+    this.rawConfig = config;
+    this.sources = sources;
+    if (currentIndex >= 0) {
+      this.sourceIndex = currentIndex;
+      this.publishState({}, true);
+      return {
+        keptCurrent: true,
+        switched: false,
+        source: this.currentSource,
+      };
+    }
+    const shouldAutoplay = this.playing;
+    this.sourceIndex = findDefaultIndex({ raw: config }, sources);
+    this.loadCurrentSource({ autoplay: shouldAutoplay });
+    return {
+      keptCurrent: false,
+      switched: true,
+      source: this.currentSource,
+    };
+  }
+
+  createWebview() {
+    const webview = document.createElement('webview');
+    webview.className = 'cinema-bilibili-webview';
+    webview.style.opacity = '0';
+    webview.setAttribute('partition', 'persist:cinema-bilibili');
+    webview.setAttribute('allowpopups', 'false');
+    webview.addEventListener('dom-ready', () => {
+      this.domReady = true;
+      this.domReadyLatencyMs = this.loadStartedAt > 0
+        ? Math.round(performance.now() - this.loadStartedAt)
+        : null;
+      this.flushCommands();
+    });
+    webview.addEventListener('did-fail-load', (event) => {
+      if (event.errorCode === -3 || event.isMainFrame === false) return;
+      this.publishState({
+        attached: false,
+        error: `B站页面加载失败：${event.errorDescription || event.errorCode}`,
+      }, true);
+    });
+    webview.addEventListener('ipc-message', (event) => {
+      const payload = event.args?.[0] || {};
+      this.handleGuestEvent(payload);
+    });
+    this.webview = webview;
+    this.mount.replaceChildren(webview);
+  }
+
+  handleGuestEvent(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    if (payload.type === 'ready') {
+      this.guestReady = true;
+      this.guestReadyLatencyMs = this.loadStartedAt > 0
+        ? Math.round(performance.now() - this.loadStartedAt)
+        : null;
+      this.configureGuest();
+      if (this.lastListenerPose) {
+        this.updateListener(
+          this.lastListenerPose.position,
+          this.lastListenerPose.forward,
+          this.lastListenerPose.up,
+          performance.now(),
+          true,
+        );
+      }
+      this.flushCommands();
+      return;
+    }
+    if (payload.type === 'video-attached') {
+      this.videoAttachedLatencyMs = this.loadStartedAt > 0
+        ? Math.round(performance.now() - this.loadStartedAt)
+        : null;
+      return;
+    }
+    if (payload.type === 'video-ready') {
+      this.frameReady = true;
+      this.persistenceReady = true;
+      this.readyLatencyMs = this.loadStartedAt > 0
+        ? Math.round(performance.now() - this.loadStartedAt)
+        : null;
+      this.publishState(payload);
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (this.webview) {
+          this.webview.style.opacity = '1';
+          globalThis.cinemaDesktop?.signalVideoReady?.();
+        }
+      }));
+      const preferred = Number(this.preferredQuality);
+      const current = Number(payload.quality);
+      const retryKey = `${this.sourceIndex}:${this.currentSource?.bvid || ''}:${this.currentSource?.page || 1}:${preferred}`;
+      if ([16, 32, 64, 80].includes(preferred)
+        && current !== preferred
+        && this.qualityAutoRetryKey !== retryKey) {
+        this.qualityAutoRetryKey = retryKey;
+        void this.setQuality(preferred);
+      }
+      return;
+    }
+    if (payload.type === 'state') {
+      this.publishState(payload);
+      return;
+    }
+    if (payload.type === 'spatial-audio') {
+      this.publishState({
+        ...this.state,
+        spatialAudio: {
+          ready: Boolean(payload.ready),
+          contextState: payload.contextState || null,
+          panningModel: payload.panningModel || 'HRTF',
+          error: payload.error || null,
+          observedAtMs: payload.observedAtMs || Date.now(),
+        },
+      }, true);
+      return;
+    }
+    if (payload.type === 'quality-state') {
+      this.publishState({
+        ...this.state,
+        quality: payload.quality ?? null,
+        width: payload.width || 0,
+        height: payload.height || 0,
+        qualityStatus: payload.status || 'idle',
+        qualityRequested: payload.requested ?? null,
+        qualityError: payload.error || null,
+      }, true);
+      return;
+    }
+    if (payload.type === 'quality-options') {
+      this.publishState({
+        ...this.state,
+        qualityOptions: Array.isArray(payload.options)
+          ? payload.options.map((option) => ({ ...option }))
+          : [],
+      }, true);
+      return;
+    }
+    if (payload.type === 'edge') {
+      this.publishState({ ...this.state, currentTime: payload.currentTime, ended: true });
+      this.onEdge?.(payload);
+      return;
+    }
+    if (payload.type === 'playback-error') {
+      this.publishState({ ...this.state, error: payload.message || '播放失败' }, true);
+    }
+  }
+
+  publishState(next, force = false) {
+    const previous = this.state;
+    this.state = Object.freeze({ ...this.state, ...next, playbackId: next.playbackId ?? this.state.playbackId });
+    const changed = force
+      || previous.attached !== this.state.attached
+      || previous.paused !== this.state.paused
+      || previous.muted !== this.state.muted
+      || previous.quality !== this.state.quality
+      || previous.width !== this.state.width
+      || previous.height !== this.state.height
+      || previous.qualityStatus !== this.state.qualityStatus
+      || previous.qualityError !== this.state.qualityError
+      || Math.floor(previous.currentTime) !== Math.floor(this.state.currentTime);
+    if (changed) this.onStateChange?.(this.state, this.currentSource);
+    if (changed) this.persistPlaybackState();
+  }
+
+  loadCurrentSource({ autoplay = true, startSeconds = null } = {}) {
+    const source = this.currentSource;
+    if (!source || !this.webview) return;
+    this.autoplay = Boolean(autoplay);
+    this.domReady = false;
+    this.guestReady = false;
+    this.frameReady = false;
+    this.qualityAutoRetryKey = '';
+    this.loadStartedAt = performance.now();
+    this.readyLatencyMs = null;
+    this.domReadyLatencyMs = null;
+    this.guestReadyLatencyMs = null;
+    this.videoAttachedLatencyMs = null;
+    if (this.webview) this.webview.style.opacity = '0';
+    this.pendingCommands = [];
+    this.startApplied = false;
+    this.resumeSeconds = Math.max(
+      Number(source.startSeconds) || 0,
+      Number(startSeconds) || Number(source.startSeconds) || 0,
+    );
+    this.publishState({
+      attached: false,
+      paused: true,
+      ended: false,
+      currentTime: this.resumeSeconds,
+      duration: null,
+      quality: null,
+      width: 0,
+      height: 0,
+      qualityOptions: [],
+      qualityStatus: 'idle',
+      qualityRequested: null,
+      qualityError: null,
+      error: null,
+    }, true);
+    this.webview.src = `https://www.bilibili.com/video/${source.bvid}/?p=${source.page}`;
+  }
+
+  configureGuest() {
+    const source = this.currentSource;
+    if (!source) return;
+    this.send({
+      type: 'configure',
+      autoplay: this.autoplay,
+      startSeconds: this.resumeSeconds ?? source.startSeconds,
+      endSeconds: source.endSeconds,
+      playbackId: this.sourceIndex + 1,
+      preferredQuality: 0,
+    });
+  }
+
+  reloadAtQuality(qn) {
+    const source = this.currentSource;
+    const quality = Number(qn);
+    if (!source || !this.webview || ![16, 32, 64, 80].includes(quality)) return false;
+    this.autoplay = this.playing;
+    this.preferredQuality = quality;
+    this.resumeSeconds = Math.max(
+      Number(source.startSeconds) || 0,
+      Number(this.state.currentTime) || Number(source.startSeconds) || 0,
+    );
+    this.domReady = false;
+    this.guestReady = false;
+    this.frameReady = false;
+    this.qualityAutoRetryKey = '';
+    this.loadStartedAt = performance.now();
+    this.readyLatencyMs = null;
+    this.domReadyLatencyMs = null;
+    this.guestReadyLatencyMs = null;
+    this.videoAttachedLatencyMs = null;
+    if (this.webview) this.webview.style.opacity = '0';
+    this.pendingCommands = [];
+    this.publishState({
+      ...this.state,
+      attached: false,
+      paused: true,
+      ended: false,
+      currentTime: this.resumeSeconds,
+      qualityStatus: 'pending',
+      qualityRequested: quality,
+      qualityError: null,
+    }, true);
+    try {
+      this.webview.reload();
+    } catch {
+      this.loadCurrentSource({ autoplay: this.autoplay });
+      return false;
+    }
+    return true;
+  }
+
+  send(command) {
+    if (!this.webview) return false;
+    if (!this.domReady || !this.guestReady || typeof this.webview.send !== 'function') {
+      this.pendingCommands.push(command);
+      if (this.pendingCommands.length > 32) this.pendingCommands.shift();
+      return false;
+    }
+    try {
+      this.webview.send('cinema:player-command', command);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  flushCommands() {
+    if (!this.domReady || !this.guestReady) return;
+    const commands = this.pendingCommands.splice(0);
+    for (const command of commands) this.send(command);
+  }
+
+  play() {
+    this.send({ type: 'play' });
+  }
+
+  pause() {
+    this.send({ type: 'pause' });
+  }
+
+  toggle() {
+    if (this.playing) this.pause();
+    else this.play();
+  }
+
+  seek(time) {
+    this.send({ type: 'seek', time: Math.max(0, Number(time) || 0) });
+  }
+
+  seekRelative(seconds) {
+    const duration = Number(this.state.duration);
+    const next = Math.max(0, Math.min(
+      Number.isFinite(duration) ? duration : Number.POSITIVE_INFINITY,
+      Number(this.state.currentTime || 0) + Number(seconds || 0),
+    ));
+    this.seek(next);
+  }
+
+  updateListener(position, forward, up, now = performance.now(), force = false) {
+    if (!this.guestReady || !position || !forward || !up) return false;
+    if (!force && now - this.lastListenerAt < 50) return false;
+    const pose = {
+      position: Array.from(position, Number),
+      forward: Array.from(forward, Number),
+      up: Array.from(up, Number),
+    };
+    if (!force && this.lastListenerPose
+      && pose.position.every((value, index) => value === this.lastListenerPose.position[index])
+      && pose.forward.every((value, index) => value === this.lastListenerPose.forward[index])
+      && pose.up.every((value, index) => value === this.lastListenerPose.up[index])) {
+      return false;
+    }
+    this.lastListenerAt = now;
+    this.lastListenerPose = pose;
+    return this.send({ type: 'listener', ...pose });
+  }
+
+  setMuted(muted) {
+    this.publishState({ muted: Boolean(muted), volume: muted ? 0 : Math.max(0.6, this.state.volume) });
+    this.send({ type: 'mute', muted: Boolean(muted) });
+  }
+
+  setVolume(volume) {
+    const normalized = Math.max(0, Math.min(1, Number(volume) || 0));
+    this.publishState({ volume: normalized, muted: normalized === 0 });
+    this.send({ type: 'volume', volume: normalized });
+  }
+
+  async setQuality(qn) {
+    const target = Number(qn);
+    if (![16, 32, 64, 80].includes(target)) {
+      return { ok: false, requested: target, error: '不支持的清晰度' };
+    }
+    this.preferredQuality = target;
+    const bridge = globalThis.cinemaDesktop;
+    if (bridge?.setBilibiliQuality) {
+      this.publishState({
+        ...this.state,
+        qualityStatus: 'pending',
+        qualityRequested: target,
+        qualityError: null,
+      }, true);
+      try {
+        const result = await bridge.setBilibiliQuality(target);
+        if (result?.superseded) return result;
+        const final = result?.final || {};
+        const finalQuality = Number(
+          final.activeQn ?? final.reportedQuality ?? final.quality
+            ?? result?.quality ?? this.state.quality,
+        );
+        const actualQuality = [16, 32, 64, 80].includes(finalQuality)
+          ? finalQuality : this.state.quality;
+        if (result?.ok) {
+          this.publishState({
+            ...this.state,
+            quality: actualQuality,
+            width: Number(final.width) || this.state.width || 0,
+            height: Number(final.height) || this.state.height || 0,
+            qualityStatus: 'confirmed',
+            qualityRequested: target,
+            qualityError: null,
+          }, true);
+        } else {
+          this.publishState({
+            ...this.state,
+            quality: actualQuality,
+            width: Number(final.width) || this.state.width || 0,
+            height: Number(final.height) || this.state.height || 0,
+            qualityStatus: 'failed',
+            qualityRequested: target,
+            qualityError: result?.error || '清晰度切换失败',
+          }, true);
+        }
+        this.refreshQualityOptions();
+        return result;
+      } catch (error) {
+        this.publishState({
+          ...this.state,
+          qualityStatus: 'failed',
+          qualityRequested: target,
+          qualityError: error?.message || String(error),
+        }, true);
+        return { ok: false, requested: target, error: error?.message || String(error) };
+      }
+    }
+    this.send({ type: 'quality', qn: target });
+    return null;
+  }
+
+  refreshQualityOptions() {
+    this.send({ type: 'refresh-quality' });
+  }
+
+  playbackSnapshot() {
+    const source = this.currentSource;
+    if (!source || !this.state.attached) return null;
+    return {
+      version: 1,
+      bvid: source.bvid,
+      page: source.page,
+      sourceIndex: this.sourceIndex,
+      title: source.title,
+      positionSeconds: Math.max(
+        Number(source.startSeconds) || 0,
+        Math.floor(Number(this.state.currentTime) || 0),
+      ),
+      durationSeconds: Number.isFinite(Number(this.state.duration))
+        ? Math.floor(Number(this.state.duration)) : null,
+      updatedAtMs: Date.now(),
+    };
+  }
+
+  persistPlaybackState(force = false) {
+    if (!this.persistenceEnabled || !this.persistenceReady) return false;
+    const snapshot = this.playbackSnapshot();
+    if (!snapshot) return false;
+    const signature = [
+      snapshot.bvid,
+      snapshot.page,
+      snapshot.positionSeconds,
+    ].join(':');
+    const now = Date.now();
+    if (!force && signature === this.lastSaveSignature) return false;
+    if (!force && now - this.lastSaveAt < 900) return false;
+    this.lastSaveSignature = signature;
+    this.lastSaveAt = now;
+    globalThis.cinemaDesktop?.savePlaybackState?.(snapshot);
+    return true;
+  }
+
+  flushPlaybackState() {
+    const snapshot = this.playbackSnapshot();
+    if (!snapshot) return false;
+    globalThis.cinemaDesktop?.flushPlaybackState?.(snapshot);
+    return true;
+  }
+
+  select(index) {
+    const next = Number(index);
+    if (!Number.isInteger(next) || next < 0 || next >= this.sources.length || next === this.sourceIndex) {
+      return false;
+    }
+    this.sourceIndex = next;
+    this.loadCurrentSource({ autoplay: true });
+    return true;
+  }
+
+  previous() {
+    return this.select((this.sourceIndex - 1 + this.sources.length) % this.sources.length);
+  }
+
+  next() {
+    return this.select((this.sourceIndex + 1) % this.sources.length);
+  }
+
+  debugState() {
+    return Object.freeze({
+      ...this.state,
+      sourceIndex: this.sourceIndex,
+      preferredQuality: this.preferredQuality,
+      sourceTitle: this.currentSource?.title || '',
+      sourceUrl: this.currentSource
+        ? `https://www.bilibili.com/video/${this.currentSource.bvid}/?p=${this.currentSource.page}`
+        : '',
+      domReady: this.domReady,
+      guestReady: this.guestReady,
+      frameReady: this.frameReady,
+      readyLatencyMs: this.readyLatencyMs,
+      domReadyLatencyMs: this.domReadyLatencyMs,
+      guestReadyLatencyMs: this.guestReadyLatencyMs,
+      videoAttachedLatencyMs: this.videoAttachedLatencyMs,
+      autoplay: this.autoplay,
+      persistenceEnabled: this.persistenceEnabled,
+      restoredFromPersistence: Boolean(this.restoredPlayback),
+      restoredPositionSeconds: this.restoredPlayback?.positionSeconds ?? null,
+    });
+  }
+}

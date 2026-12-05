@@ -25,7 +25,7 @@
       }
     </script>
   </head>
-  <body class="loading">
+  <body class="loading seat-selector-only">
     <div class="loader" role="progressbar" aria-label="Loading the cinema">
       <div class="loader__battery"><span class="loader__level"></span></div>
       <span class="loader__percent">2%</span>
@@ -48,8 +48,8 @@
     <aside class="panel" aria-label="Seats">
       <div class="panel__card panel__head">
         <div>
-          <h2 class="panel__title">Choose your seats</h2>
-          <p class="panel__meta">Charge · Tonight 20:30 · Screen 1</p>
+          <h2 class="panel__title">Charge</h2>
+          <p class="panel__meta">Screen 1</p>
         </div>
         <button class="panel__close" type="button" aria-label="Close the seat map">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
@@ -63,60 +63,78 @@
       <div class="panel__card panel__map">
         <div class="map"></div>
         <ul class="legend">
-          <li class="legend__item legend__item--free">Free</li>
-          <li class="legend__item legend__item--taken">Taken</li>
-          <li class="legend__item legend__item--yours">Yours</li>
-          <li class="legend__item legend__item--best">Best view</li>
+          <li class="legend__item legend__item--free">空座</li>
+          <li class="legend__item legend__item--taken">已选</li>
+          <li class="legend__item legend__item--best">最佳观影区</li>
         </ul>
-      </div>
-      <div class="panel__card tickets">
-        <h3 class="tickets__title">Your tickets</h3>
-        <ul class="tickets__list"></ul>
-        <p class="tickets__empty">Sit in a seat and add it to your tickets.</p>
-        <div class="tickets__footer">
-          <span class="tickets__total"></span>
-          <button class="tickets__book" type="button" disabled>Book</button>
-        </div>
       </div>
     </aside>
 
     <div class="seat-label" aria-hidden="true"><span class="seat-label__pill"></span></div>
 
-    <div class="dock">
-      <button class="dock__play" type="button" aria-label="Play the film">
-        <svg class="dock__icon dock__icon--play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z" /></svg>
-        <svg class="dock__icon dock__icon--pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" /></svg>
-      </button>
-      <button class="dock__round dock__stop" type="button" aria-label="Stop the film and bring the lights up" hidden>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5" /></svg>
-      </button>
-      <div class="dock__film">
-        <span class="dock__title">Charge</span>
-        <span class="dock__meta">Blender Studio · 2022</span>
+    <section class="player-shell" aria-label="播放器">
+      <div class="player-progress">
+        <span class="player-progress__time player-progress__current">0:00</span>
+        <input class="player-progress__seek" type="range" min="0" max="1" step="0.001" value="0" aria-label="播放进度" />
+        <span class="player-progress__time player-progress__duration">0:00</span>
       </div>
-      <span class="dock__divider" aria-hidden="true"></span>
-      <span class="dock__status" aria-live="polite">Pick a seat to see its view</span>
-      <button class="dock__button dock__add" type="button" hidden>Add</button>
-      <button class="dock__button dock__stand" type="button" aria-label="Stand up" hidden>
-        <svg class="dock__stand-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 18.5V6M6.5 11.5L12 6l5.5 5.5" /></svg>
-        <span class="dock__stand-label">Stand up</span>
-      </button>
-      <span class="dock__divider" aria-hidden="true"></span>
-      <button class="dock__fx" type="button" aria-pressed="true" title="4D effects: fog, smoke, sparks, strobes and seat motion">
-        <span class="dock__fx-label">4D</span><span class="dock__fx-dot" aria-hidden="true"></span>
-      </button>
-      <button class="dock__round dock__sound" type="button" aria-pressed="false" aria-label="Turn the sound off">
-        <svg class="dock__glyph dock__glyph--on" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" /><path class="stroke" d="M15.5 9a4 4 0 010 6M18 6.5a7.5 7.5 0 010 11" /></svg>
-        <svg class="dock__glyph dock__glyph--off" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" /><path class="stroke" d="M16 9.5l5 5M21 9.5l-5 5" /></svg>
-      </button>
-      <button class="dock__round dock__tilt" type="button" aria-pressed="false" aria-label="Tilt your phone to look around" hidden>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect class="stroke" x="7.5" y="3.5" width="9" height="17" rx="2" /><path class="stroke" d="M3 9.5a9 9 0 000 5M21 9.5a9 9 0 010 5" /></svg>
-      </button>
-      <button class="dock__round dock__seats" type="button" aria-label="Seat map">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h3v3H4zM10.5 7h3v3h-3zM17 7h3v3h-3zM4 14h3v3H4zM10.5 14h3v3h-3zM17 14h3v3h-3z" /></svg>
-      </button>
-    </div>
-    <p class="keys" aria-label="Controls"></p>
+      <div class="dock">
+        <div class="dock__transport">
+          <button class="dock__round dock__previous" type="button" aria-label="上一集">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4h2v12H4Zm3 6 8-6v12Z" /></svg>
+          </button>
+          <button class="dock__play" type="button" aria-label="播放">
+            <svg class="dock__icon dock__icon--play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z" /></svg>
+            <svg class="dock__icon dock__icon--pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" /></svg>
+          </button>
+          <button class="dock__round dock__next" type="button" aria-label="下一集">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M14 4h2v12h-2ZM4 4l9 6-9 6Z" /></svg>
+          </button>
+        </div>
+        <div class="dock__film">
+          <span class="dock__title">Charge</span>
+        </div>
+        <div class="dock__spacer" aria-hidden="true"></div>
+        <div class="dock__actions">
+          <div class="quality-control">
+            <button class="dock__button dock__quality" type="button" aria-expanded="false">--</button>
+            <div class="quality-menu" hidden>
+              <button type="button" data-quality="80"><span>1080P</span><span class="quality-login">登录</span></button>
+              <button type="button" data-quality="64"><span>720P</span><span class="quality-login">登录</span></button>
+              <button type="button" data-quality="32"><span>480P</span></button>
+              <button type="button" data-quality="16"><span>360P</span></button>
+            </div>
+          </div>
+          <button class="dock__button dock__stand" type="button" aria-label="Stand up" hidden>
+            <svg class="dock__stand-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 18.5V6M6.5 11.5L12 6l5.5 5.5" /></svg>
+            <span class="dock__stand-label">Stand up</span>
+          </button>
+          <button class="dock__fx" type="button" aria-pressed="true" title="4D effects: fog, smoke, sparks, strobes and seat motion">
+            <span class="dock__fx-label">4D</span><span class="dock__fx-dot" aria-hidden="true"></span>
+          </button>
+          <div class="volume-control">
+            <button class="dock__round dock__sound" type="button" aria-expanded="false" aria-label="音量">
+              <svg class="dock__glyph dock__glyph--on" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" /><path class="stroke" d="M15.5 9a4 4 0 010 6M18 6.5a7.5 7.5 0 010 11" /></svg>
+              <svg class="dock__glyph dock__glyph--off" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" /><path class="stroke" d="M16 9.5l5 5M21 9.5l-5 5" /></svg>
+            </button>
+            <div class="volume-popover" hidden>
+              <input class="volume-slider" type="range" min="0" max="100" step="1" value="100" orient="vertical" aria-label="音量" />
+            </div>
+          </div>
+          <div class="playlist-control">
+            <button class="dock__round dock__playlist" type="button" aria-expanded="false" aria-label="播放列表">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v2H4zm0 6h16v2H4zm0 6h10v2H4zm12-1v6l5-3z" /></svg>
+            </button>
+            <div class="playlist-popover" role="menu" aria-label="播放列表" hidden>
+              <div class="playlist-list"></div>
+            </div>
+          </div>
+        </div>
+        <button class="dock__round dock__seats" type="button" aria-label="Seat map">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h3v3H4zM10.5 7h3v3h-3zM17 7h3v3h-3zM4 14h3v3H4zM10.5 14h3v3h-3zM17 14h3v3h-3z" /></svg>
+        </button>
+      </div>
+    </section>
 
     <div class="toast" role="status" aria-live="polite"></div>
     <p class="no-3d__message">This demo needs a browser with WebGPU or WebGL 2.</p>

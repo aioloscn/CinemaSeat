@@ -1,8 +1,14 @@
 import * as THREE from 'three/webgpu';
 import { pass } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
-import { SEATS, ROWS, ROW_LETTERS, SEATS_PER_ROW, seatAt, isTaken, priceOf } from './layout.js';
-import { houseDim } from './light.js';
+import {
+  SCREEN,
+  SCREEN_CENTER,
+  SEATS,
+  ROW_NUMBERS,
+  isTaken,
+} from './layout.js';
+import { filmAverage, houseDim } from './light.js';
 import { buildRoom } from './room.js';
 import { Seats } from './seats.js';
 import { Film } from './film.js';
@@ -10,38 +16,48 @@ import { Rig } from './rig.js';
 import { Effects } from './effects.js';
 import { CueTrack } from './cues.js';
 import { CinemaAudio } from './audio.js';
-import { Gyro, canTilt } from './gyro.js';
 import { SeatPreview } from './preview.js';
 import { SeatMap } from './map.js';
 import { Audience } from './audience.js';
+import { CSS3DObject, CSS3DRenderer } from './lib/addons/CSS3DRenderer.js';
+import { BilibiliPlayer } from './player.js';
 
 const $ = (selector) => document.querySelector(selector);
 const dom = {
   theater: $('.theater'),
   label: $('.seat-label'),
   labelText: $('.seat-label__pill'),
+  playerShell: $('.player-shell'),
+  progress: $('.player-progress__seek'),
+  progressCurrent: $('.player-progress__current'),
+  progressDuration: $('.player-progress__duration'),
   play: $('.dock__play'),
-  stop: $('.dock__stop'),
-  status: $('.dock__status'),
-  add: $('.dock__add'),
+  previous: $('.dock__previous'),
+  next: $('.dock__next'),
+  title: $('.dock__title'),
   stand: $('.dock__stand'),
+  qualityControl: $('.quality-control'),
+  quality: $('.dock__quality'),
+  qualityMenu: $('.quality-menu'),
   fx: $('.dock__fx'),
   sound: $('.dock__sound'),
-  tilt: $('.dock__tilt'),
+  volumeControl: $('.volume-control'),
+  volumePopover: $('.volume-popover'),
+  volumeSlider: $('.volume-slider'),
+  playlist: $('.dock__playlist'),
+  playlistPopover: $('.playlist-popover'),
+  playlistList: $('.playlist-list'),
   seatsButton: $('.dock__seats'),
-  keys: $('.keys'),
   toast: $('.toast'),
   fade: $('.fade'),
   video: $('.film'),
   panel: $('.panel'),
+  panelTitle: $('.panel__title'),
+  panelMeta: $('.panel__meta'),
   panelClose: $('.panel__close'),
   map: $('.map'),
   previewWindow: $('.preview__window'),
   previewCaption: $('.preview__caption'),
-  tickets: $('.tickets__list'),
-  ticketsEmpty: $('.tickets__empty'),
-  total: $('.tickets__total'),
-  book: $('.tickets__book'),
   loaderLevel: $('.loader__level'),
   loaderPercent: $('.loader__percent'),
 };
@@ -66,13 +82,9 @@ function progress(value, duration = 0.45) {
 }
 
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-const finePointer = window.matchMedia('(hover: hover) and (pointer: fine)');
 // Where the seat map is a sheet over the view (css/base.css).
 const sheetLayout = window.matchMedia('(max-width: 900px), (max-height: 720px)');
-const MAX_TICKETS = 8;
-
-const seatName = (seat) => `Row ${ROW_LETTERS[seat.row]} · Seat ${seat.number}`;
-const euros = (value) => `€${value.toFixed(2)}`;
+const seatName = (seat) => `${ROW_NUMBERS[seat.row]}排 · ${seat.number}号`;
 
 async function start() {
   // three.js and the demo's code have loaded.
@@ -91,11 +103,53 @@ async function start() {
   const film = new Film(dom.video);
   await film.loadPoster('assets/charge-poster.jpg');
   progress(60);
-  const { room, showFilm } = buildRoom({ poster: film.poster, video: film.texture });
+  const { room, showFilm, screen } = buildRoom({ poster: film.poster, video: film.texture });
   const seats = new Seats();
   const audience = new Audience();
   const effects = new Effects();
   scene.add(room, seats.group, audience.group, effects.group);
+
+  const cssRenderer = new CSS3DRenderer();
+  cssRenderer.domElement.className = 'css3d-layer';
+  dom.theater.append(cssRenderer.domElement);
+  const cssScene = new THREE.Scene();
+  const playerSurface = document.createElement('div');
+  playerSurface.className = 'cinema-screen-surface';
+  playerSurface.style.height = `${1200 * SCREEN.height / SCREEN.width}px`;
+  playerSurface.style.display = 'none';
+  let screenCurtainOpen = false;
+  window.cinemaDesktop?.onToggleCurtain?.(() => {
+    screenCurtainOpen = !screenCurtainOpen;
+    playerSurface.classList.toggle('has-curtain', screenCurtainOpen);
+    playerSurface.dataset.curtain = screenCurtainOpen ? '1' : '0';
+  });
+  const playerMount = document.createElement('div');
+  playerMount.className = 'cinema-screen-mount';
+  playerMount.style.width = '100%';
+  playerMount.style.height = '100%';
+  playerSurface.append(playerMount);
+  const playerObject = new CSS3DObject(playerSurface);
+  playerObject.position.set(0, SCREEN_CENTER.y, 0.02);
+  playerObject.scale.setScalar(SCREEN.width / 1200);
+  cssScene.add(playerObject);
+
+  let bilibiliPlayer = null;
+  let externalState = null;
+  let autoNextTimer = 0;
+  const cancelAutoNext = () => {
+    clearTimeout(autoNextTimer);
+    autoNextTimer = 0;
+  };
+  const handleBilibiliEdge = () => {
+    cancelAutoNext();
+    if (!bilibiliPlayer || bilibiliPlayer.sources.length <= 1) return;
+    const sourceIndex = bilibiliPlayer.sourceIndex;
+    autoNextTimer = setTimeout(() => {
+      autoNextTimer = 0;
+      if (!bilibiliPlayer || bilibiliPlayer.sourceIndex !== sourceIndex) return;
+      bilibiliPlayer.next();
+    }, 650);
+  };
   // The house lights start down, and come up once everything is ready.
   houseDim.value = 1;
   progress(72);
@@ -103,7 +157,6 @@ async function start() {
   const rig = new Rig(camera, { fade: dom.fade });
   const cues = new CueTrack(effects, rig);
   const audio = new CinemaAudio(dom.video);
-  const gyro = new Gyro(rig);
   const preview = new SeatPreview(renderer, scene, dom.previewWindow);
 
   // Bloom for the glowing parts, then the seat preview drawn into its window.
@@ -120,6 +173,7 @@ async function start() {
     camera.fov = THREE.MathUtils.clamp(THREE.MathUtils.radToDeg(vertical), 38, 78);
     camera.updateProjectionMatrix();
     renderer.setSize(width, height);
+    cssRenderer.setSize(width, height);
   }
   resize();
   window.addEventListener('resize', resize);
@@ -129,59 +183,10 @@ async function start() {
   await document.fonts.ready;
   progress(92);
 
-  // ---- Your tickets ----
-
-  const tickets = new Set();
-  let booked = false;
-
   function updateSeatUI() {
     const seat = rig.seat;
-    dom.status.textContent = seat ? seatName(seat) : 'Pick a seat to see its view';
     dom.stand.hidden = !seat;
-    dom.add.hidden = !seat;
-    if (seat) {
-      const inTickets = tickets.has(seat.index);
-      dom.add.innerHTML = inTickets
-        ? '✓ <span class="dock__add-long">In your tickets</span><span class="dock__add-short">Added</span>'
-        : `Add<span class="dock__add-price"> · ${euros(priceOf(seat))}</span>`;
-      dom.add.setAttribute('aria-pressed', inTickets);
-    }
     map.setCurrent(seat);
-    updateKeys();
-  }
-
-  function updateTickets() {
-    seats.setTickets(tickets);
-    map.setTickets(tickets);
-    dom.tickets.replaceChildren(
-      ...[...tickets].map((index) => {
-        const seat = SEATS[index];
-        const item = document.createElement('li');
-        item.className = `ticket${booked ? ' is-booked' : ''}`;
-        item.innerHTML = `
-          <button class="ticket__go" type="button" aria-label="Go to ${seatName(seat)}">
-            <span class="ticket__row">${ROW_LETTERS[seat.row]}</span><span class="ticket__seat">${seat.number}</span>
-          </button>
-          <button class="ticket__remove" type="button" aria-label="Remove ${seatName(seat)}">×</button>`;
-        item.querySelector('.ticket__go').addEventListener('click', () => go(seat));
-        item.querySelector('.ticket__remove').addEventListener('click', () => toggleTicket(seat));
-        return item;
-      })
-    );
-    dom.ticketsEmpty.hidden = tickets.size > 0;
-    const total = [...tickets].reduce((sum, index) => sum + priceOf(SEATS[index]), 0);
-    dom.total.textContent = tickets.size ? `${tickets.size} seat${tickets.size > 1 ? 's' : ''} · ${euros(total)}` : '';
-    dom.book.disabled = tickets.size === 0 || booked;
-    dom.book.textContent = booked ? 'Booked ✓' : 'Book';
-    updateSeatUI();
-  }
-
-  function toggleTicket(seat) {
-    if (tickets.has(seat.index)) tickets.delete(seat.index);
-    else if (tickets.size >= MAX_TICKETS) return toast(`Up to ${MAX_TICKETS} seats per booking`);
-    else tickets.add(seat.index);
-    booked = false;
-    updateTickets();
   }
 
   let toastTimer;
@@ -207,22 +212,6 @@ async function start() {
     if (sheetLayout.matches) dom.panel.classList.remove('is-open');
   }
 
-  // The next free seat in a direction, skipping taken ones.
-  function nextSeat(seat, dRow, dNumber) {
-    if (dNumber) {
-      for (let n = seat.number + dNumber; n >= 1 && n <= SEATS_PER_ROW; n += dNumber) {
-        const next = seatAt(seat.row, n);
-        if (!isTaken(next)) return next;
-      }
-      return null;
-    }
-    for (let row = seat.row + dRow; row >= 0 && row < ROWS; row += dRow) {
-      const free = SEATS.filter((s) => s.row === row && !isTaken(s));
-      if (free.length) return free.reduce((best, s) => (Math.abs(s.s - seat.s) < Math.abs(best.s - seat.s) ? s : best));
-    }
-    return null;
-  }
-
   // ---- Pointing at seats in the room ----
 
   const raycaster = new THREE.Raycaster();
@@ -241,7 +230,7 @@ async function start() {
     dom.theater.classList.toggle('is-over-seat', free);
     dom.label.classList.toggle('is-visible', !!seat);
     if (seat) {
-      dom.labelText.textContent = free ? seatName(seat) : `${seatName(seat)} · Taken`;
+      dom.labelText.textContent = free ? seatName(seat) : `${seatName(seat)} · 已选`;
       dom.label.classList.toggle('is-taken', !free);
     }
   }
@@ -258,7 +247,7 @@ async function start() {
     onPreview: (seat) => {
       if (seat) {
         preview.show(seat);
-        dom.previewCaption.textContent = `${seatName(seat)}${isTaken(seat) ? ' · Taken' : ` · ${euros(priceOf(seat))}`}`;
+        dom.previewCaption.textContent = `${seatName(seat)}${isTaken(seat) ? ' · 已选' : ''}`;
       } else {
         preview.hide();
       }
@@ -323,73 +312,77 @@ async function start() {
   // ---- Keyboard ----
 
   window.addEventListener('keydown', (event) => {
-    if (event.target.closest('.map, input, textarea')) return;
-    const onControl = event.target.closest('button, a');
-    const seat = rig.seat;
-    if (event.key === 'Escape') {
-      if (dom.panel.classList.contains('is-open')) return dom.panel.classList.remove('is-open');
-      if (seat) go(null);
-      return;
-    }
-    if (event.key === ' ' && !onControl) {
-      event.preventDefault();
-      togglePlay();
-      return;
-    }
-    if (event.key.toLowerCase() === 'a' && seat && !onControl) return toggleTicket(seat);
-    if (event.key.toLowerCase() === 's' && !dom.stop.hidden && !onControl) return stopFilm();
-    const moves = { ArrowLeft: [0, -1], ArrowRight: [0, 1], ArrowUp: [-1, 0], ArrowDown: [1, 0] };
-    const move = moves[event.key];
-    if (!move) return;
+    if (event.key !== 'Escape') return;
     event.preventDefault();
-    if (!seat) {
-      const start = seatAt(6, 11);
-      go(isTaken(start) ? (nextSeat(start, 0, 1) ?? nextSeat(start, 0, -1)) : start);
-      return;
-    }
-    const next = nextSeat(seat, move[0], move[1]);
-    if (next) go(next, true);
+    const hidden = dom.playerShell.classList.toggle('is-hidden');
+    dom.playerShell.setAttribute('aria-hidden', String(hidden));
+    dom.qualityMenu.hidden = true;
+    dom.quality.setAttribute('aria-expanded', 'false');
+    dom.volumePopover.hidden = true;
+    dom.sound.setAttribute('aria-expanded', 'false');
+    dom.playlistPopover.hidden = true;
+    dom.playlist.setAttribute('aria-expanded', 'false');
   });
 
-  // The controls, spelled out under the dock and updated as you go.
-  function updateKeys() {
-    const key = (k) => `<kbd>${k}</kbd>`;
-    let items;
-    if (!finePointer.matches) {
-      items = ['Tap a seat to fly there', gyro.enabled ? 'Drag or tilt to look around' : 'Drag to look around'];
-    } else if (rig.seat) {
-      items = [
-        `${key('←')}${key('→')} Next seat`,
-        `${key('↑')}${key('↓')} Row`,
-        `${key('A')} Add to tickets`,
-        `${key('Esc')} Back up`,
-        `${key('Drag')} Look around`,
-        `${key('Space')} ${film.playing ? 'Pause' : 'Play'}`,
-        ...(dom.stop.hidden ? [] : [`${key('S')} Stop`]),
-      ];
-    } else {
-      items = [
-        `${key('Click')} A seat to fly there`,
-        `${key('←')}${key('→')}${key('↑')}${key('↓')} Jump into a seat`,
-        `${key('Drag')} Look around`,
-        `${key('Space')} ${film.playing ? 'Pause' : 'Play'}`,
-        ...(dom.stop.hidden ? [] : [`${key('S')} Stop`]),
-      ];
-    }
-    dom.keys.innerHTML = items.map((item) => `<span class="keys__item">${item}</span>`).join('');
-  }
+  const suppressSpaceButtonActivation = (event) => {
+    if ((event.code !== 'Space' && event.key !== ' ') || !event.target.closest?.('button')) return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  dom.playerShell.addEventListener('keydown', suppressSpaceButtonActivation);
+  dom.playerShell.addEventListener('keyup', suppressSpaceButtonActivation);
+  dom.playerShell.addEventListener('keypress', suppressSpaceButtonActivation);
 
   // ---- The dock ----
 
-  dom.add.addEventListener('click', () => rig.seat && toggleTicket(rig.seat));
   dom.stand.addEventListener('click', () => go(null));
 
-  dom.book.addEventListener('click', () => {
-    if (!tickets.size) return;
-    booked = true;
-    const list = [...tickets].map((i) => SEATS[i].label).join(', ');
-    toast(`Booked ${list} for Charge. Enjoy the film.`);
-    updateTickets();
+  let pendingLightFrame = null;
+  let decodingLightFrame = false;
+  const screenLightingStats = {
+    enabled: Boolean(window.cinemaDesktop?.isElectron),
+    frameCount: 0,
+    appliedFrameCount: 0,
+    lastObservedAtMs: 0,
+    average: [0, 0, 0],
+  };
+  window.cinemaScreenLightingStats = screenLightingStats;
+
+  async function consumeScreenLightFrames() {
+    if (decodingLightFrame) return;
+    decodingLightFrame = true;
+    while (pendingLightFrame && bilibiliPlayer) {
+      const imageUrl = pendingLightFrame;
+      pendingLightFrame = null;
+      try {
+        const image = new Image();
+        image.src = imageUrl;
+        await image.decode();
+        if (bilibiliPlayer) {
+          film.sample(image);
+          screenLightingStats.appliedFrameCount += 1;
+          screenLightingStats.average = [
+            filmAverage.value.x,
+            filmAverage.value.y,
+            filmAverage.value.z,
+          ];
+        }
+      } catch {}
+    }
+    decodingLightFrame = false;
+  }
+
+  window.cinemaDesktop?.onScreenLightFrame?.((payload) => {
+    if (!payload || payload.enabled === false) {
+      pendingLightFrame = null;
+      if (bilibiliPlayer) film.clearExternalLight();
+      return;
+    }
+    screenLightingStats.frameCount += 1;
+    screenLightingStats.enabled = true;
+    screenLightingStats.lastObservedAtMs = Number(payload.observedAtMs) || Date.now();
+    pendingLightFrame = payload.image;
+    void consumeScreenLightFrames();
   });
 
   const setFx = (on) => {
@@ -402,40 +395,513 @@ async function start() {
     toast(effects.enabled ? '4D effects on' : '4D effects off');
   });
 
-  dom.sound.addEventListener('click', () => {
-    audio.setMuted(!audio.muted);
-    dom.sound.setAttribute('aria-pressed', audio.muted);
-    dom.sound.setAttribute('aria-label', audio.muted ? 'Turn the sound on' : 'Turn the sound off');
+  const formatTime = (value) => {
+    const seconds = Math.max(0, Math.floor(Number(value) || 0));
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.floor((seconds % 3600) / 60);
+    const rest = seconds % 60;
+    return hours > 0
+      ? `${hours}:${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}`
+      : `${minutes}:${String(rest).padStart(2, '0')}`;
+  };
+
+  const playbackTimeline = () => {
+    if (bilibiliPlayer) {
+      const source = bilibiliPlayer.currentSource;
+      const start = Math.max(0, Number(source?.startSeconds) || 0);
+      const configuredEnd = Number(source?.endSeconds);
+      const end = Number.isFinite(configuredEnd) && configuredEnd > start
+        ? configuredEnd
+        : Math.max(start, Number(externalState?.duration) || start);
+      return {
+        start,
+        end,
+        current: Math.max(start, Number(externalState?.currentTime) || start),
+        duration: Math.max(0, end - start),
+      };
+    }
+    const duration = Number.isFinite(dom.video.duration) ? dom.video.duration : 0;
+    return {
+      start: 0,
+      end: duration,
+      current: Number(dom.video.currentTime) || 0,
+      duration,
+    };
+  };
+
+  let scrubbingProgress = false;
+  const renderProgress = () => {
+    const timeline = playbackTimeline();
+    const relative = Math.max(0, Math.min(timeline.duration, timeline.current - timeline.start));
+    if (!scrubbingProgress) dom.progress.value = String(relative);
+    dom.progress.max = String(Math.max(timeline.duration, 0.001));
+    dom.progress.style.setProperty(
+      '--player-progress',
+      `${timeline.duration ? relative / timeline.duration * 100 : 0}%`,
+    );
+    dom.progressCurrent.textContent = formatTime(relative);
+    dom.progressDuration.textContent = formatTime(timeline.duration);
+  };
+
+  dom.progress.addEventListener('pointerdown', () => {
+    scrubbingProgress = true;
+  });
+  dom.progress.addEventListener('input', () => {
+    const timeline = playbackTimeline();
+    const relative = Math.max(0, Math.min(timeline.duration, Number(dom.progress.value) || 0));
+    dom.progress.style.setProperty(
+      '--player-progress',
+      `${timeline.duration ? relative / timeline.duration * 100 : 0}%`,
+    );
+    dom.progressCurrent.textContent = formatTime(relative);
+  });
+  dom.progress.addEventListener('change', () => {
+    const timeline = playbackTimeline();
+    const target = timeline.start + Math.max(0, Number(dom.progress.value) || 0);
+    scrubbingProgress = false;
+    if (bilibiliPlayer) bilibiliPlayer.seek(target);
+    else if (Number.isFinite(dom.video.duration)) dom.video.currentTime = target;
+    renderProgress();
   });
 
-  if (canTilt()) {
-    dom.tilt.hidden = false;
-    dom.tilt.addEventListener('click', async () => {
-      if (gyro.enabled) gyro.disable();
-      else if (!(await gyro.enable())) return toast('Tilt needs access to motion');
-      dom.tilt.setAttribute('aria-pressed', gyro.enabled);
-      updateKeys();
+  const qualityLabels = new Map([
+    [80, '1080P'],
+    [64, '720P'],
+    [32, '480P'],
+    [16, '360P'],
+  ]);
+  let bilibiliLoggedIn = false;
+  let lastQualityError = '';
+  const refreshBilibiliLoginStatus = async () => {
+    try {
+      bilibiliLoggedIn = Boolean(await window.cinemaDesktop?.getBilibiliLoginStatus?.());
+    } catch {
+      bilibiliLoggedIn = false;
+    }
+    syncQualityButton();
+    return bilibiliLoggedIn;
+  };
+  const syncQualityButton = () => {
+    const qn = Number(externalState?.quality);
+    const requested = Number(externalState?.qualityRequested);
+    const pending = externalState?.qualityStatus === 'pending';
+    const label = qualityLabels.get(qn) || '--';
+    dom.quality.textContent = pending
+      ? `${qualityLabels.get(requested) || '切换'}…`
+      : label;
+    dom.quality.classList.toggle('is-pending', pending);
+    const optionByQuality = new Map(
+      (externalState?.qualityOptions || []).map((option) => [Number(option.quality), option]),
+    );
+    dom.qualityMenu.querySelectorAll('[data-quality]').forEach((button) => {
+      const itemQuality = Number(button.dataset.quality);
+      const option = optionByQuality.get(itemQuality);
+      button.classList.toggle('is-active', itemQuality === qn);
+      const needsLogin = !bilibiliLoggedIn
+        && (Boolean(option?.loginRequired) || itemQuality >= 64);
+      const needsMember = Boolean(option?.memberRequired);
+      button.classList.toggle('needs-login', needsLogin || needsMember);
+      const badge = button.querySelector('.quality-login');
+      if (badge) badge.textContent = needsMember ? '大会员' : '登录';
     });
+    const error = String(externalState?.qualityError || '');
+    if (externalState?.qualityStatus === 'failed' && error && error !== lastQualityError) {
+      lastQualityError = error;
+      toast(error);
+    } else if (externalState?.qualityStatus === 'confirmed') {
+      lastQualityError = '';
+    }
+  };
+  const closeQualityMenu = () => {
+    dom.qualityMenu.hidden = true;
+    dom.quality.setAttribute('aria-expanded', 'false');
+  };
+  dom.quality.addEventListener('click', () => {
+    const open = dom.qualityMenu.hidden;
+    if (open) {
+      void refreshBilibiliLoginStatus();
+      bilibiliPlayer?.refreshQualityOptions();
+      closePlaylist();
+      dom.volumePopover.hidden = true;
+      dom.sound.setAttribute('aria-expanded', 'false');
+    }
+    dom.qualityMenu.hidden = !open;
+    dom.quality.setAttribute('aria-expanded', String(open));
+  });
+  dom.qualityMenu.addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-quality]');
+    if (!button) return;
+    const qn = Number(button.dataset.quality);
+    await refreshBilibiliLoginStatus();
+    const option = (externalState?.qualityOptions || [])
+      .find((candidate) => Number(candidate.quality) === qn);
+    const needsLogin = !bilibiliLoggedIn
+      && (Boolean(option?.loginRequired) || qn >= 64);
+    if (needsLogin) {
+      closeQualityMenu();
+      toast('正在打开 B站登录...');
+      const loginRequest = window.cinemaDesktop?.openBilibiliLogin?.();
+      const loggedIn = loginRequest ? await loginRequest.catch(() => false) : false;
+      bilibiliLoggedIn = Boolean(loggedIn);
+      syncQualityButton();
+      if (!bilibiliLoggedIn) {
+        toast('未完成 B站登录，清晰度未更改');
+        return;
+      }
+      toast(`登录成功，正在重新加载并切换至 ${qualityLabels.get(qn) || '所选清晰度'}`);
+      if (bilibiliPlayer?.reloadAtQuality(qn)) return;
+    }
+    closeQualityMenu();
+    await bilibiliPlayer?.setQuality(qn);
+  });
+
+  let playlistSignature = '';
+  let playlistGroupSequence = 0;
+  let lastPlaylistCurrent = null;
+  const expandedPlaylistGroups = new Set();
+  const closePlaylist = () => {
+    dom.playlistPopover.hidden = true;
+    dom.playlist.setAttribute('aria-expanded', 'false');
+  };
+
+  const setPlaylistGroupExpanded = (group, expanded) => {
+    if (!group) return;
+    const id = group.dataset.collection;
+    const button = group.querySelector('.playlist-group__button');
+    const children = group.querySelector('.playlist-group__children');
+    group.classList.toggle('is-expanded', expanded);
+    button?.setAttribute('aria-expanded', String(expanded));
+    if (children) children.hidden = !expanded;
+    if (expanded) expandedPlaylistGroups.add(id);
+    else expandedPlaylistGroups.delete(id);
+  };
+
+  const createPlaylistButton = (source, index, child = false) => {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = child ? 'playlist-item is-child' : 'playlist-item';
+    item.dataset.index = String(index);
+    item.setAttribute('role', 'menuitem');
+    item.textContent = source.itemTitle || source.title;
+    return item;
+  };
+
+  const buildPlaylistGroups = (sources) => {
+    const groups = [];
+    const collections = new Map();
+    sources.forEach((source, index) => {
+      if (!source.collectionId) {
+        groups.push({ collection: false, source, index });
+        return;
+      }
+      let group = collections.get(source.collectionId);
+      if (!group) {
+        group = {
+          collection: true,
+          id: source.collectionId,
+          title: source.collectionTitle,
+          entries: [],
+        };
+        collections.set(source.collectionId, group);
+        groups.push(group);
+      }
+      group.entries.push({ source, index });
+    });
+    return groups;
+  };
+
+  function syncPlaylist() {
+    const sources = bilibiliPlayer?.sources || [];
+    const current = Number(bilibiliPlayer?.sourceIndex) || 0;
+    const signature = sources.map((source) => (
+      `${source.id}\u0000${source.title}\u0000${source.collectionId}\u0000${source.collectionTitle}`
+    )).join('\u0001');
+    if (signature !== playlistSignature) {
+      playlistSignature = signature;
+      const groups = buildPlaylistGroups(sources);
+      const collectionIds = new Set(
+        groups.filter((group) => group.collection).map((group) => group.id),
+      );
+      for (const id of expandedPlaylistGroups) {
+        if (!collectionIds.has(id)) expandedPlaylistGroups.delete(id);
+      }
+      const nodes = groups.map((group) => {
+        if (!group.collection) return createPlaylistButton(group.source, group.index);
+        const wrapper = document.createElement('div');
+        wrapper.className = 'playlist-group';
+        wrapper.dataset.collection = group.id;
+        const panelId = `cinema-playlist-group-${++playlistGroupSequence}`;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'playlist-group__button';
+        button.dataset.collectionToggle = group.id;
+        button.setAttribute('role', 'menuitem');
+        button.setAttribute('aria-controls', panelId);
+        const title = document.createElement('span');
+        title.className = 'playlist-group__title';
+        title.textContent = group.title;
+        const count = document.createElement('span');
+        count.className = 'playlist-group__count';
+        count.textContent = String(group.entries.length);
+        const chevron = document.createElement('span');
+        chevron.className = 'playlist-group__chevron';
+        chevron.textContent = '›';
+        chevron.setAttribute('aria-hidden', 'true');
+        button.append(title, count, chevron);
+        const children = document.createElement('div');
+        children.id = panelId;
+        children.className = 'playlist-group__children';
+        children.setAttribute('role', 'group');
+        children.replaceChildren(...group.entries.map((entry) => (
+          createPlaylistButton(entry.source, entry.index, true)
+        )));
+        wrapper.append(button, children);
+        setPlaylistGroupExpanded(wrapper, expandedPlaylistGroups.has(group.id));
+        return wrapper;
+      });
+      dom.playlistList.replaceChildren(...nodes);
+      lastPlaylistCurrent = null;
+    }
+    dom.playlistList.querySelectorAll('[data-index]').forEach((item) => {
+      const active = Number(item.dataset.index) === current;
+      item.classList.toggle('is-current', active);
+      if (active) item.setAttribute('aria-current', 'true');
+      else item.removeAttribute('aria-current');
+    });
+    dom.playlistList.querySelectorAll('.playlist-group__button').forEach((button) => {
+      const group = button.closest('.playlist-group');
+      const active = Boolean(group?.querySelector('.playlist-item.is-current'));
+      button.classList.toggle('is-current', active);
+      if (active && current !== lastPlaylistCurrent) setPlaylistGroupExpanded(group, true);
+    });
+    lastPlaylistCurrent = current;
+    const hasChoice = sources.length > 1;
+    dom.previous.disabled = !hasChoice;
+    dom.next.disabled = !hasChoice;
+    dom.playlist.disabled = sources.length === 0;
   }
+
+  dom.previous.addEventListener('click', () => {
+    cancelAutoNext();
+    bilibiliPlayer?.previous();
+    closePlaylist();
+  });
+  dom.next.addEventListener('click', () => {
+    cancelAutoNext();
+    bilibiliPlayer?.next();
+    closePlaylist();
+  });
+  dom.playlist.addEventListener('click', () => {
+    const open = dom.playlistPopover.hidden;
+    if (open) {
+      closeQualityMenu();
+      dom.volumePopover.hidden = true;
+      dom.sound.setAttribute('aria-expanded', 'false');
+    }
+    dom.playlistPopover.hidden = !open;
+    dom.playlist.setAttribute('aria-expanded', String(open));
+  });
+  dom.playlistList.addEventListener('click', (event) => {
+    const toggle = event.target.closest('[data-collection-toggle]');
+    if (toggle) {
+      const group = toggle.closest('.playlist-group');
+      setPlaylistGroupExpanded(group, toggle.getAttribute('aria-expanded') !== 'true');
+      return;
+    }
+    const item = event.target.closest('[data-index]');
+    if (!item) return;
+    cancelAutoNext();
+    bilibiliPlayer?.select(Number(item.dataset.index));
+    closePlaylist();
+  });
+
+  let adjustingVolume = false;
+  const syncSoundButton = (muted, volume = 1) => {
+    const silent = Boolean(muted) || Number(volume) <= 0;
+    if (!adjustingVolume) dom.volumeSlider.value = String(Math.round(Number(volume) * 100));
+    dom.sound.setAttribute('aria-pressed', String(silent));
+    dom.sound.setAttribute('aria-label', silent ? '音量（静音）' : '音量');
+  };
+
+  let volumeHideTimer = 0;
+  let volumeDismissTimer = 0;
+  const hideVolumeNow = () => {
+    clearTimeout(volumeHideTimer);
+    clearTimeout(volumeDismissTimer);
+    dom.volumePopover.hidden = true;
+    dom.sound.setAttribute('aria-expanded', 'false');
+  };
+  const showVolume = (autoHideMs = 0) => {
+    clearTimeout(volumeHideTimer);
+    clearTimeout(volumeDismissTimer);
+    closeQualityMenu();
+    closePlaylist();
+    dom.volumePopover.hidden = false;
+    dom.sound.setAttribute('aria-expanded', 'true');
+    if (Number(autoHideMs) > 0) {
+      volumeDismissTimer = setTimeout(hideVolumeNow, Number(autoHideMs));
+    }
+  };
+  const hideVolume = () => {
+    clearTimeout(volumeHideTimer);
+    clearTimeout(volumeDismissTimer);
+    volumeHideTimer = setTimeout(hideVolumeNow, 120);
+  };
+  dom.sound.addEventListener('click', showVolume);
+  dom.volumeControl.addEventListener('pointerenter', () => {
+    clearTimeout(volumeHideTimer);
+    clearTimeout(volumeDismissTimer);
+  });
+  dom.volumeControl.addEventListener('pointerleave', hideVolume);
+  dom.volumeControl.addEventListener('focusin', showVolume);
+  dom.volumeControl.addEventListener('focusout', (event) => {
+    if (!dom.volumeControl.contains(event.relatedTarget)) hideVolume();
+  });
+  dom.volumeSlider.addEventListener('pointerdown', () => {
+    adjustingVolume = true;
+  });
+  window.addEventListener('pointerup', () => {
+    adjustingVolume = false;
+  });
+  dom.volumeSlider.addEventListener('input', () => {
+    const volume = Math.max(0, Math.min(1, Number(dom.volumeSlider.value) / 100));
+    syncSoundButton(volume <= 0, volume);
+    if (bilibiliPlayer) bilibiliPlayer.setVolume(volume);
+    else {
+      dom.video.volume = volume;
+      dom.video.muted = volume <= 0;
+      audio.setMuted(volume <= 0);
+    }
+  });
+
+  window.cinemaDesktop?.onPlayerKey?.((key) => {
+    if (!bilibiliPlayer) return;
+    if (key === 'ArrowLeft') {
+      bilibiliPlayer.seekRelative(-5);
+      return;
+    }
+    if (key === 'ArrowRight') {
+      bilibiliPlayer.seekRelative(5);
+      return;
+    }
+    if (key !== 'ArrowUp' && key !== 'ArrowDown') return;
+    const current = Math.max(0, Math.min(1, Number(bilibiliPlayer.state.volume) || 0));
+    const volume = Math.max(0, Math.min(1, current + (key === 'ArrowUp' ? 0.1 : -0.1)));
+    bilibiliPlayer.setVolume(volume);
+    syncSoundButton(volume <= 0, volume);
+    showVolume(900);
+  });
+
+  document.addEventListener('pointerdown', (event) => {
+    if (!dom.qualityControl.contains(event.target)) closeQualityMenu();
+    if (!dom.playlist.closest('.playlist-control').contains(event.target)) closePlaylist();
+    if (!dom.volumeControl.contains(event.target)) {
+      hideVolumeNow();
+    }
+  });
 
   dom.seatsButton.addEventListener('click', () => dom.panel.classList.toggle('is-open'));
   dom.panelClose.addEventListener('click', () => dom.panel.classList.remove('is-open'));
 
+  syncSoundButton(false, 1);
+  syncPlaylist();
+
   // ---- The film and the house lights ----
 
   let lights = null;
+  let houseLightsReady = false;
+  let houseTarget = null;
+  const houseLightStats = {
+    ready: false,
+    target: null,
+    value: houseDim.value,
+  };
+  window.cinemaHouseLightStats = houseLightStats;
   const dimLights = (down) => {
+    const target = down ? 1 : 0;
+    houseLightStats.target = target;
+    if (houseTarget === target && lights) return;
+    houseTarget = target;
+    if (!houseLightsReady) return;
     lights?.kill();
-    lights = gsap.to(houseDim, { value: down ? 1 : 0, duration: down ? 3.2 : 2.4, ease: 'power1.inOut' });
+    lights = gsap.to(houseDim, {
+      value: target,
+      duration: down ? 3.2 : 2.4,
+      ease: 'power1.inOut',
+    });
   };
 
   const setPlaying = (playing) => {
     dom.play.classList.toggle('is-playing', playing);
     dom.play.setAttribute('aria-label', playing ? 'Pause the film' : 'Play the film');
-    updateKeys();
   };
 
+  function applyExternalPlayerState(state, source) {
+    externalState = state;
+    if (source) {
+      dom.title.textContent = source.title;
+      dom.panelTitle.textContent = source.title;
+      dom.panelMeta.textContent = 'Screen 1';
+    }
+    syncSoundButton(Boolean(state?.muted), Number(state?.volume ?? 1));
+    syncQualityButton();
+    syncPlaylist();
+    renderProgress();
+    const playing = Boolean(state?.attached && !state.paused && !state.ended);
+    setPlaying(playing);
+    if (playing) {
+      dimLights(true);
+    } else if (!state?.attached || state?.ended) {
+      dimLights(false);
+    }
+  }
+
+  async function initializeBilibiliPlayer() {
+    if (!window.cinemaDesktop?.isElectron) return;
+    const player = new BilibiliPlayer({
+      mount: playerMount,
+      configUrl: './videos.json',
+      onStateChange: applyExternalPlayerState,
+      onEdge: handleBilibiliEdge,
+    });
+    bilibiliPlayer = player;
+    try {
+      await player.init();
+      playerSurface.style.display = '';
+      screen.visible = false;
+      window.cinemaPlayer = player;
+      applyExternalPlayerState(player.state, player.currentSource);
+      void consumeScreenLightFrames();
+      void refreshBilibiliLoginStatus();
+      window.cinemaDesktop?.onVideosConfigChanged?.((payload) => {
+        if (!bilibiliPlayer) return;
+        if (!payload?.ok) {
+          toast(`videos.json 更新失败：${payload?.error || '配置无效'}`);
+          return;
+        }
+        try {
+          cancelAutoNext();
+          const result = bilibiliPlayer.applyVideoConfig(payload.config);
+          syncPlaylist();
+          toast(result.keptCurrent ? '播放列表已热更新' : '播放列表已更新，已切换到当前默认视频');
+        } catch (error) {
+          toast(`videos.json 更新失败：${error?.message || error}`);
+        }
+      });
+    } catch (error) {
+      bilibiliPlayer = null;
+      externalState = null;
+      playerSurface.style.display = 'none';
+      screen.visible = true;
+      console.error('Bilibili player initialization failed', error);
+    }
+  }
+
   async function togglePlay() {
+    if (bilibiliPlayer) {
+      bilibiliPlayer.toggle();
+      return;
+    }
     if (film.playing) {
       film.pause();
       setPlaying(false);
@@ -455,8 +921,6 @@ async function start() {
       return;
     }
     setPlaying(true);
-    dom.stop.hidden = false;
-    updateKeys();
     gsap.to(showFilm, { value: 1, duration: 0.6 });
     dimLights(true);
   }
@@ -466,23 +930,32 @@ async function start() {
   // poster is back (its first frame is black, and would flash on the screen otherwise).
   let stopped = null;
   function stopFilm() {
+    if (bilibiliPlayer) {
+      bilibiliPlayer.pause();
+      bilibiliPlayer.seek(bilibiliPlayer.currentSource?.startSeconds || 0);
+      setPlaying(false);
+      return;
+    }
     film.pause();
     film.showPoster();
     setPlaying(false);
-    dom.stop.hidden = true;
     stopped = gsap.to(showFilm, { value: 0, duration: 0.8, onComplete: () => film.rewind() });
     dimLights(false);
-    updateKeys();
   }
-  dom.stop.addEventListener('click', stopFilm);
   dom.video.addEventListener('ended', stopFilm);
 
-  updateTickets();
+  await initializeBilibiliPlayer();
+  renderProgress();
 
   // ---- Render loop ----
 
   const timer = new THREE.Timer();
   const labelPoint = new THREE.Vector3();
+  const listenerPosition = [0, 0, 0];
+  const listenerForward = [0, 0, 0];
+  const listenerUp = [0, 0, 0];
+  const listenerForwardVector = new THREE.Vector3();
+  const listenerUpVector = new THREE.Vector3();
   let first = true;
   renderer.setAnimationLoop((now) => {
     timer.update(now);
@@ -492,11 +965,27 @@ async function start() {
     film.update(dt);
     seats.update(dt);
     audience.update(dt);
-    gyro.update(dt);
-    cues.update(dom.video.currentTime, film.playing, camera);
+    cues.update(
+      bilibiliPlayer ? 0 : dom.video.currentTime,
+      bilibiliPlayer ? false : film.playing,
+      camera,
+    );
     effects.update(dt, time, rig);
     rig.update(dt);
-    audio.update(camera);
+    houseLightStats.value = houseDim.value;
+    if (bilibiliPlayer) {
+      camera.position.toArray(listenerPosition);
+      listenerForwardVector.set(0, 0, -1).applyQuaternion(camera.quaternion).toArray(listenerForward);
+      listenerUpVector.set(0, 1, 0).applyQuaternion(camera.quaternion).toArray(listenerUp);
+      bilibiliPlayer.updateListener(
+        listenerPosition,
+        listenerForward,
+        listenerUp,
+        performance.now(),
+      );
+    }
+    if (!bilibiliPlayer) audio.update(camera);
+    renderProgress();
 
     // The view moves a little with the head turn, so check what's under the mouse every frame.
     if (rig.pointer.active && press.id === null && !rig.busy) setHovered(pickAt(hoverAt.x, hoverAt.y));
@@ -509,12 +998,20 @@ async function start() {
     preview.layout();
     preview.render();
     pipeline.render();
+    cssRenderer.render(cssScene, camera);
 
     if (first) {
       first = false;
       progress(100, 0.35).then(() => {
         document.body.classList.remove('loading');
-        lights = gsap.to(houseDim, { value: 0, duration: 2.6, delay: 0.3, ease: 'power1.inOut' });
+        houseLightsReady = true;
+        houseLightStats.ready = true;
+        lights = gsap.to(houseDim, {
+          value: houseTarget ?? 0,
+          duration: 2.6,
+          delay: 0.3,
+          ease: 'power1.inOut',
+        });
       });
     }
   });

@@ -24,11 +24,11 @@ export function screenPoint(u, v) {
   };
 }
 
-// Stadium seating: 12 rows (A at the front), each a step higher than the one in front.
+// Stadium seating: 12 numbered rows (1 at the front), each a step higher than the one in front.
 // The first row is about as far from the screen as the screen is wide, so the screen
 // fills about 60° of the view there (the original demo's front row saw 77°).
-export const ROW_LETTERS = 'ABCDEFGHIJKL';
-export const ROWS = ROW_LETTERS.length;
+export const ROW_NUMBERS = Array.from({ length: 12 }, (_, index) => String(index + 1));
+export const ROWS = ROW_NUMBERS.length;
 export const ROW_FRONT = 10.4;
 export const ROW_DEPTH = 1.15;
 export const ROW_RISE = 0.42;
@@ -71,7 +71,8 @@ export function arcPoint(radius, s, y = 0) {
   return new Vector3(radius * Math.sin(angle), y, ARC_CENTER_Z + radius * Math.cos(angle));
 }
 
-// Arc positions of the seats (left to right) and of the aisles.
+// Arc positions of the seats and aisles. Numbering increases from screen-left to screen-right
+// as viewed by the audience, so seat 1 is the leftmost seat in each row.
 export const SEAT_S = [];
 export const AISLE_S = [];
 {
@@ -97,7 +98,7 @@ for (let row = 0; row < ROWS; row++) {
       index: SEATS.length,
       row,
       number: k + 1,
-      label: `${ROW_LETTERS[row]}${k + 1}`,
+      label: `${row + 1}-${k + 1}`,
       s,
       angle: s / radius,
       position: arcPoint(radius, s, rowFloor(row)),
@@ -116,12 +117,8 @@ export const laneEye = (row, s) =>
 export const OVERVIEW_EYE = new Vector3(0, rowFloor(PLATFORM) + 3, ROOM.back - 0.6);
 export const OVERVIEW_TARGET = new Vector3(0, 2.4, 9);
 
-// The best view: about two thirds back, in the middle (rows F to H, seats 8 to 15).
+// The best view: about two thirds back, in the middle (rows 6 to 8, seats 8 to 15).
 export const isBest = (seat) => seat.row >= 5 && seat.row <= 7 && seat.number >= 8 && seat.number <= 15;
-export const PRICE = 13;
-export const PRICE_BEST = 15;
-export const priceOf = (seat) => (isBest(seat) ? PRICE_BEST : PRICE);
-
 // Seats someone else has already booked: small groups, a few more of them in the best rows.
 // Seeded, so it's the same every time.
 export const TAKEN = new Set();

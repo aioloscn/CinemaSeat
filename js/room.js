@@ -339,5 +339,5 @@ export function buildRoom({ poster, video }) {
   beam.renderOrder = 10;
   room.add(beam);
 
-  return { room, showFilm };
+  return { room, showFilm, screen };
 }

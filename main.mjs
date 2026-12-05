@@ -1,0 +1,1461 @@
+import { app, BrowserWindow, ipcMain, Menu, session, shell } from 'electron';
+import { existsSync, mkdirSync, watch, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const projectRoot = dirname(fileURLToPath(import.meta.url));
+const appIconPath = join(projectRoot, 'assets', 'app-icon.ico');
+const bundledVideosConfigPath = join(projectRoot, 'videos.json');
+const rendererPreload = join(projectRoot, 'renderer-preload.cjs');
+const playerPreload = join(projectRoot, 'preload.cjs');
+const bilibiliPartition = 'persist:cinema-bilibili';
+const smokeTest = process.argv.includes('--smoke-test');
+const persistenceSmoke = smokeTest && process.argv.includes('--smoke-persistence');
+const createShortcutRequested = process.argv.includes('--create-desktop-shortcut');
+if (smokeTest) {
+  app.setPath('userData', join(app.getPath('temp'), 'cinema-seat-smoke-profile'));
+}
+const playbackStatePath = join(app.getPath('userData'), 'playback-state.json');
+
+const mimeTypes = new Map([
+  ['.html', 'text/html; charset=utf-8'],
+  ['.css', 'text/css; charset=utf-8'],
+  ['.js', 'text/javascript; charset=utf-8'],
+  ['.mjs', 'text/javascript; charset=utf-8'],
+  ['.json', 'application/json; charset=utf-8'],
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+  ['.png', 'image/png'],
+  ['.svg', 'image/svg+xml'],
+  ['.webp', 'image/webp'],
+  ['.mp4', 'video/mp4'],
+  ['.webm', 'video/webm'],
+  ['.woff2', 'font/woff2'],
+]);
+
+let mainWindow = null;
+let loginWindow = null;
+let staticServer = null;
+let videoGuest = null;
+let bilibiliSession = null;
+let videosConfigPath = bundledVideosConfigPath;
+let videosConfigWatcher = null;
+let videosConfigWatchTimer = null;
+let videosConfigRevision = 0;
+let lastPlaybackState = null;
+let playbackStateSaveTimer = null;
+let persistenceSmokePosition = null;
+let screenLightingActive = false;
+let screenLightingTimer = null;
+let screenLightingBusy = false;
+let screenLightingSubscribed = false;
+let screenLightingWatchdog = null;
+let screenLightingForceCapture = false;
+let lastScreenLightingAt = 0;
+let qualityGeneration = 0;
+let qualityQueue = Promise.resolve();
+
+app.setName('Cinema Seat');
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+app.commandLine.appendSwitch('lang', 'zh-CN');
+app.commandLine.appendSwitch(
+  'host-resolver-rules',
+  'MAP hw-v2-web-player-tracker.biliapi.net 0.0.0.0, '
+    + 'MAP hw-v2-web-player-tracker.biliapi.net. 0.0.0.0',
+);
+
+function browserUserAgent() {
+  const chromeVersion = process.versions.chrome || '143.0.0.0';
+  return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 `
+    + `(KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`;
+}
+
+function sendToMainWindow(channel, payload) {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  const contents = mainWindow.webContents;
+  if (!contents || contents.isDestroyed()) return false;
+  contents.send(channel, payload);
+  return true;
+}
+
+function normalizePlaybackState(value) {
+  if (!value || typeof value !== 'object') return null;
+  const bvid = String(value.bvid || '');
+  const page = Number(value.page);
+  const positionSeconds = Number(value.positionSeconds);
+  if (!/^BV[0-9A-Za-z]+$/.test(bvid)
+    || !Number.isSafeInteger(page) || page < 1
+    || !Number.isFinite(positionSeconds) || positionSeconds < 0) {
+    return null;
+  }
+  return {
+    version: 1,
+    bvid,
+    page,
+    sourceIndex: Number.isSafeInteger(Number(value.sourceIndex)) ? Number(value.sourceIndex) : null,
+    title: String(value.title || ''),
+    positionSeconds: Math.floor(positionSeconds),
+    durationSeconds: Number.isFinite(Number(value.durationSeconds))
+      ? Math.floor(Number(value.durationSeconds)) : null,
+    updatedAtMs: Number.isFinite(Number(value.updatedAtMs))
+      ? Number(value.updatedAtMs) : Date.now(),
+  };
+}
+
+async function loadStoredPlaybackState() {
+  try {
+    return normalizePlaybackState(JSON.parse(await readFile(playbackStatePath, 'utf8')));
+  } catch {
+    return null;
+  }
+}
+
+async function writeStoredPlaybackState() {
+  if (!lastPlaybackState) return;
+  await mkdir(dirname(playbackStatePath), { recursive: true });
+  await writeFile(playbackStatePath, `${JSON.stringify(lastPlaybackState, null, 2)}\n`);
+}
+
+function schedulePlaybackStateSave(value) {
+  const normalized = normalizePlaybackState(value);
+  if (!normalized) return false;
+  lastPlaybackState = normalized;
+  clearTimeout(playbackStateSaveTimer);
+  playbackStateSaveTimer = setTimeout(() => {
+    playbackStateSaveTimer = null;
+    void writeStoredPlaybackState().catch((error) => {
+      console.warn(`Playback state save failed: ${error.message}`);
+    });
+  }, 180);
+  return true;
+}
+
+function flushPlaybackStateSync() {
+  clearTimeout(playbackStateSaveTimer);
+  playbackStateSaveTimer = null;
+  if (!lastPlaybackState) return;
+  try {
+    mkdirSync(dirname(playbackStatePath), { recursive: true });
+    writeFileSync(playbackStatePath, `${JSON.stringify(lastPlaybackState, null, 2)}\n`);
+  } catch (error) {
+    console.warn(`Playback state flush failed: ${error.message}`);
+  }
+}
+
+async function publishVideosConfig() {
+  videosConfigRevision += 1;
+  try {
+    const config = JSON.parse(await readFile(videosConfigPath, 'utf8'));
+    if (!config || !Array.isArray(config.sources) || config.sources.length === 0) {
+      throw new Error('videos.json 中没有可用的 sources');
+    }
+    sendToMainWindow('cinema:videos-config-changed', {
+      ok: true,
+      config,
+      revision: videosConfigRevision,
+      path: videosConfigPath,
+    });
+  } catch (error) {
+    sendToMainWindow('cinema:videos-config-changed', {
+      ok: false,
+      revision: videosConfigRevision,
+      path: videosConfigPath,
+      error: error?.message || String(error),
+    });
+  }
+}
+
+function scheduleVideosConfigBroadcast() {
+  clearTimeout(videosConfigWatchTimer);
+  videosConfigWatchTimer = setTimeout(() => {
+    videosConfigWatchTimer = null;
+    void publishVideosConfig();
+  }, 180);
+}
+
+async function prepareVideosConfig() {
+  let candidate = process.env.CINEMA_SEAT_VIDEOS?.trim();
+  if (!candidate) {
+    candidate = smokeTest
+      ? join(app.getPath('userData'), 'videos.json')
+      : join(app.isPackaged ? dirname(process.execPath) : projectRoot, 'videos.json');
+  }
+  try {
+    await mkdir(dirname(candidate), { recursive: true });
+    if (smokeTest || !existsSync(candidate)) {
+      await copyFile(bundledVideosConfigPath, candidate);
+    }
+    videosConfigPath = candidate;
+  } catch {
+    const fallback = join(app.getPath('userData'), 'videos.json');
+    try {
+      await mkdir(dirname(fallback), { recursive: true });
+      if (!existsSync(fallback)) await copyFile(bundledVideosConfigPath, fallback);
+      videosConfigPath = fallback;
+    } catch {
+      videosConfigPath = bundledVideosConfigPath;
+    }
+  }
+  videosConfigWatcher?.close();
+  try {
+    videosConfigWatcher = watch(dirname(videosConfigPath), { persistent: false }, (_event, filename) => {
+      if (!filename || basename(filename) === basename(videosConfigPath)) {
+        scheduleVideosConfigBroadcast();
+      }
+    });
+    videosConfigWatcher.on('error', (error) => {
+      console.warn(`videos.json watcher failed: ${error.message}`);
+    });
+  } catch (error) {
+    videosConfigWatcher = null;
+    console.warn(`videos.json watcher unavailable: ${error.message}`);
+  }
+  console.log(`Video config: ${videosConfigPath}`);
+}
+
+async function seedPersistenceSmokeState() {
+  if (!persistenceSmoke) return;
+  const config = JSON.parse(await readFile(videosConfigPath, 'utf8'));
+  const first = config.sources.find((source) => {
+    const url = String(source.url || source.bvid || '');
+    return /BV[0-9A-Za-z]+/.test(url);
+  });
+  const bvid = String(first?.url || first?.bvid || '').match(/BV[0-9A-Za-z]+/)?.[0];
+  if (!bvid) return;
+  const startSeconds = (() => {
+    const raw = String(first?.startSeconds ?? first?.start ?? '0');
+    if (/^\d+(?:\.\d+)?$/.test(raw)) return Number(raw);
+    const parts = raw.split(':').map(Number);
+    return parts.length >= 2 && parts.every((part) => Number.isFinite(part))
+      ? parts.reduce((total, part) => total * 60 + part, 0) : 0;
+  })();
+  persistenceSmokePosition = startSeconds + 120;
+  const fixture = normalizePlaybackState({
+    version: 1,
+    bvid,
+    page: 1,
+    sourceIndex: 0,
+    title: String(first.title || ''),
+    positionSeconds: persistenceSmokePosition,
+    durationSeconds: 1200,
+    updatedAtMs: Date.now(),
+  });
+  if (!fixture) return;
+  lastPlaybackState = fixture;
+  await writeStoredPlaybackState();
+}
+
+function stopVideosConfigWatcher() {
+  clearTimeout(videosConfigWatchTimer);
+  videosConfigWatchTimer = null;
+  videosConfigWatcher?.close();
+  videosConfigWatcher = null;
+}
+
+function isAllowedBilibiliVideo(rawUrl) {
+  if (rawUrl === '' || rawUrl === 'about:blank') return true;
+  try {
+    const url = new URL(rawUrl);
+    return url.protocol === 'https:'
+      && (url.hostname === 'www.bilibili.com' || url.hostname === 'bilibili.com')
+      && url.pathname.startsWith('/video/');
+  } catch {
+    return false;
+  }
+}
+
+function configureBilibiliSession() {
+  if (bilibiliSession) return bilibiliSession;
+  const biliSession = session.fromPartition(bilibiliPartition);
+  bilibiliSession = biliSession;
+  biliSession.setUserAgent(browserUserAgent(), 'zh-CN,zh;q=0.9,en;q=0.7');
+  biliSession.setWebRTCIPHandlingPolicy?.('disable_non_proxied_udp');
+  biliSession.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
+    let host = '';
+    try {
+      host = new URL(details.url).hostname.replace(/\.$/, '');
+    } catch {}
+    callback({ cancel: /(?:^|\.)biliapi\.net$/i.test(host) && /web-player-tracker/i.test(host) });
+  });
+  biliSession.setPermissionCheckHandler(() => false);
+  biliSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  biliSession.on('will-download', (event) => event.preventDefault());
+  return biliSession;
+}
+
+async function hasBilibiliLogin() {
+  const cookies = await configureBilibiliSession().cookies.get({
+    url: 'https://www.bilibili.com/',
+    name: 'SESSDATA',
+  });
+  return cookies.some((cookie) => Boolean(cookie.value));
+}
+
+async function applyBilibiliQuality(qn) {
+  if (!Number.isInteger(qn) || ![0, 16, 32, 64, 80].includes(qn)) {
+    throw new Error('不支持的 B站清晰度');
+  }
+  if (!videoGuest || videoGuest.isDestroyed()) {
+    return { ok: false, requested: qn, error: 'B站播放器尚未加载' };
+  }
+  return videoGuest.executeJavaScript(`(async () => {
+    const requested = ${qn};
+    const wait = (milliseconds) => new Promise((resolveWait) => setTimeout(resolveWait, milliseconds));
+    const player = window.player;
+    const reportedQuality = () => {
+      try {
+        const raw = typeof player?.getQuality === 'function' ? player.getQuality() : null;
+        const value = raw && typeof raw === 'object'
+          ? raw.realQ ?? raw.nowQ ?? raw.newQ
+          : raw;
+        const number = Number(value);
+        return Number.isFinite(number) && number > 0 ? number : null;
+      } catch {
+        return null;
+      }
+    };
+    const qualityFromDimensions = (width, height) => {
+      if (width >= 1920 || height >= 1080) return 80;
+      if (width >= 1280 || height >= 720) return 64;
+      if (width >= 854 || height >= 480) return 32;
+      if (width >= 640 || height >= 360) return 16;
+      return null;
+    };
+    const snapshot = () => {
+      const active = document.querySelector(
+        '.bpx-player-ctrl-quality-menu-item.bpx-state-active, '
+          + '.bpx-player-ctrl-quality-menu-item[aria-checked="true"]',
+      );
+      const activeQn = Number.isFinite(Number(active?.dataset.value))
+        ? Number(active.dataset.value) : null;
+      const playerQuality = reportedQuality();
+      const media = player?.mediaElement
+        || [...document.querySelectorAll('video')]
+          .sort((left, right) => right.videoWidth * right.videoHeight - left.videoWidth * left.videoHeight)[0]
+        || null;
+      const width = Number(media?.videoWidth) || 0;
+      const height = Number(media?.videoHeight) || 0;
+      const dimensionQuality = qualityFromDimensions(width, height);
+      return { quality: playerQuality ?? activeQn, reportedQuality: playerQuality, activeQn, dimensionQuality, width, height };
+    };
+    const selected = (state) => state.quality === requested || state.activeQn === requested;
+    const actual = (state) => state.quality ?? state.activeQn ?? state.dimensionQuality ?? requested;
+    const initial = snapshot();
+    if (selected(initial)) {
+      return { ok: true, requested, quality: actual(initial), initial, final: initial };
+    }
+    let apiRequested = false;
+    if (typeof player?.requestQuality === 'function') {
+      apiRequested = true;
+      try { await player.requestQuality(requested); } catch {}
+      for (let attempt = 0; attempt < 12; attempt++) {
+        await wait(250);
+        const current = snapshot();
+        if (selected(current)) {
+          return { ok: true, requested, quality: actual(current), initial, final: current, apiRequested };
+        }
+      }
+    }
+    const root = document.querySelector('.bpx-player-ctrl-quality');
+    const trigger = root?.querySelector('.bpx-player-ctrl-quality-result') || root;
+    try {
+      trigger?.click();
+      await wait(120);
+      const item = root?.querySelector(
+        '.bpx-player-ctrl-quality-menu-item[data-value="' + requested + '"]',
+      );
+      if (!item) {
+        const final = snapshot();
+        return {
+          ok: false,
+          requested,
+          quality: actual(final),
+          initial,
+          final,
+          apiRequested,
+          error: '当前视频没有这个清晰度',
+        };
+      }
+      if (item.getAttribute('aria-disabled') === 'true'
+        || item.classList.contains('bpx-state-disabled')
+        || item.disabled) {
+        const final = snapshot();
+        return {
+          ok: false,
+          requested,
+          quality: actual(final),
+          initial,
+          final,
+          apiRequested,
+          requiresLogin: /登录|大会员/.test(String(item.textContent || '')),
+          error: '该清晰度需要登录、大会员或当前片源不可用',
+        };
+      }
+      item.click();
+    } catch {}
+    for (let attempt = 0; attempt < 20; attempt++) {
+      await wait(200);
+      const current = snapshot();
+      if (selected(current)) {
+        return { ok: true, requested, quality: actual(current), initial, final: current, apiRequested };
+      }
+    }
+    const final = snapshot();
+    return {
+      ok: false,
+      requested,
+      quality: actual(final),
+      initial,
+      final,
+      apiRequested,
+      error: '播放器没有确认清晰度切换',
+    };
+  })()`);
+}
+
+function setBilibiliQuality(qn) {
+  const generation = ++qualityGeneration;
+  const request = qualityQueue.then(() => generation === qualityGeneration
+    ? applyBilibiliQuality(qn)
+    : { ok: false, superseded: true, error: '清晰度请求已被更新' });
+  qualityQueue = request.catch(() => {});
+  return request;
+}
+
+async function openBilibiliLogin(parent) {
+  if (loginWindow && !loginWindow.isDestroyed()) {
+    loginWindow.show();
+    loginWindow.focus();
+    return hasBilibiliLogin();
+  }
+  const window = new BrowserWindow({
+    width: 1180,
+    height: 780,
+    minWidth: 860,
+    minHeight: 620,
+    parent: parent && !parent.isDestroyed() ? parent : undefined,
+    show: !smokeTest,
+    backgroundColor: '#ffffff',
+    title: '登录哔哩哔哩',
+    webPreferences: {
+      partition: bilibiliPartition,
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      spellcheck: false,
+    },
+  });
+  loginWindow = window;
+  window.setMenu(null);
+  window.webContents.setUserAgent(browserUserAgent());
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  const closed = new Promise((resolveClosed) => window.once('closed', resolveClosed));
+  await window.loadURL('https://passport.bilibili.com/login');
+  const loginPoll = setInterval(async () => {
+    if (window.isDestroyed()) return;
+    try {
+      if (await hasBilibiliLogin()) {
+        clearInterval(loginPoll);
+        if (!window.isDestroyed()) window.close();
+      }
+    } catch {}
+  }, 700);
+  window.once('closed', () => clearInterval(loginPoll));
+  await closed;
+  if (loginWindow === window) loginWindow = null;
+  return hasBilibiliLogin();
+}
+
+function installWebviewPolicy(window) {
+  window.webContents.on('will-attach-webview', (event, preferences, params) => {
+    if (!isAllowedBilibiliVideo(params.src)) {
+      event.preventDefault();
+      return;
+    }
+    delete preferences.preloadURL;
+    preferences.preload = playerPreload;
+    preferences.partition = bilibiliPartition;
+    preferences.nodeIntegration = false;
+    preferences.nodeIntegrationInSubFrames = false;
+    preferences.contextIsolation = true;
+    preferences.sandbox = true;
+    preferences.backgroundThrottling = false;
+    preferences.webSecurity = true;
+    preferences.allowRunningInsecureContent = false;
+  });
+
+  window.webContents.on('did-attach-webview', (_event, guest) => {
+    videoGuest = guest;
+    guest.setUserAgent(browserUserAgent());
+    guest.setWindowOpenHandler(() => ({ action: 'deny' }));
+    guest.on('before-input-event', handleElectronPlayerInput);
+    const guard = (event, url) => {
+      if (!isAllowedBilibiliVideo(url)) event.preventDefault();
+    };
+    guest.on('will-navigate', guard);
+    guest.on('will-redirect', guard);
+  });
+}
+
+function handleElectronPlayerInput(event, input) {
+  if (input.type !== 'keyDown' || input.isAutoRepeat) return;
+  if (input.control && !input.alt && !input.meta
+    && String(input.key || '').toLowerCase() === 'y') {
+    event.preventDefault();
+    sendToMainWindow('cinema:toggle-curtain');
+    return;
+  }
+  if (input.control && !input.alt && !input.meta
+    && String(input.key || '').toLowerCase() === 'h') {
+    event.preventDefault();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setFullScreen(!mainWindow.isFullScreen());
+    }
+    return;
+  }
+  if (input.control || input.alt || input.meta) return;
+  const aliases = {
+    Left: 'ArrowLeft',
+    Right: 'ArrowRight',
+    Up: 'ArrowUp',
+    Down: 'ArrowDown',
+  };
+  const key = aliases[input.key] || input.key;
+  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(key)) return;
+  event.preventDefault();
+  sendToMainWindow('cinema:player-key', key);
+}
+
+function sendScreenLightingFrame(image) {
+  if (!screenLightingActive || !mainWindow || mainWindow.isDestroyed()) return;
+  if (!image || image.isEmpty?.()) return;
+  const now = Date.now();
+  if (now - lastScreenLightingAt < 66) return;
+  lastScreenLightingAt = now;
+  const thumbnail = image.resize({ width: 64, height: 27, quality: 'good' });
+  sendToMainWindow('cinema:screen-light', {
+    enabled: true,
+    observedAtMs: now,
+    image: thumbnail.toDataURL(),
+  });
+}
+
+function stopScreenLighting() {
+  screenLightingActive = false;
+  clearInterval(screenLightingTimer);
+  screenLightingTimer = null;
+  screenLightingBusy = false;
+  clearTimeout(screenLightingWatchdog);
+  screenLightingWatchdog = null;
+  if (screenLightingSubscribed) {
+    try {
+      videoGuest?.endFrameSubscription?.();
+    } catch {}
+    screenLightingSubscribed = false;
+  }
+  sendToMainWindow('cinema:screen-light', { enabled: false });
+}
+
+async function captureScreenLighting() {
+  if (!screenLightingActive || screenLightingBusy || !videoGuest || videoGuest.isDestroyed()) return;
+  if (Date.now() - lastScreenLightingAt < 80) return;
+  screenLightingBusy = true;
+  try {
+    let timeout = null;
+    const image = await Promise.race([
+      videoGuest.capturePage(),
+      new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('屏幕采光截图超时')), 900);
+      }),
+    ]);
+    clearTimeout(timeout);
+    if (!screenLightingActive) return;
+    sendScreenLightingFrame(image);
+  } catch {
+    // A transient capture failure should not stop the next sample.
+  } finally {
+    screenLightingBusy = false;
+  }
+}
+
+function armScreenLightingWatchdog() {
+  clearTimeout(screenLightingWatchdog);
+  screenLightingWatchdog = setTimeout(() => {
+    if (!screenLightingActive || !screenLightingSubscribed) return;
+    if (lastScreenLightingAt > 0 && Date.now() - lastScreenLightingAt < 800) {
+      armScreenLightingWatchdog();
+      return;
+    }
+    try {
+      videoGuest?.endFrameSubscription?.();
+    } catch {}
+    screenLightingSubscribed = false;
+    screenLightingForceCapture = true;
+    startScreenLighting();
+  }, 1000);
+}
+
+function startScreenLighting() {
+  if (screenLightingTimer || screenLightingSubscribed) return;
+  screenLightingActive = true;
+  if (!screenLightingForceCapture
+    && videoGuest && !videoGuest.isDestroyed()
+    && typeof videoGuest.beginFrameSubscription === 'function') {
+    try {
+      lastScreenLightingAt = 0;
+      videoGuest.beginFrameSubscription(false, (image) => {
+        if (!screenLightingBusy) sendScreenLightingFrame(image);
+      });
+      screenLightingSubscribed = true;
+      armScreenLightingWatchdog();
+      return;
+    } catch {
+      screenLightingSubscribed = false;
+    }
+  }
+  screenLightingTimer = setInterval(() => {
+    void captureScreenLighting();
+  }, 66);
+  void captureScreenLighting();
+}
+
+function restartScreenLighting() {
+  if (!videoGuest || videoGuest.isDestroyed()) return;
+  clearInterval(screenLightingTimer);
+  screenLightingTimer = null;
+  clearTimeout(screenLightingWatchdog);
+  screenLightingWatchdog = null;
+  try {
+    if (screenLightingSubscribed) videoGuest.endFrameSubscription?.();
+  } catch {}
+  screenLightingSubscribed = false;
+  screenLightingBusy = false;
+  screenLightingForceCapture = false;
+  startScreenLighting();
+}
+
+function resolveStaticPath(requestUrl) {
+  let pathname;
+  try {
+    pathname = decodeURIComponent(new URL(requestUrl, 'http://127.0.0.1').pathname);
+  } catch {
+    return null;
+  }
+  const target = resolve(projectRoot, `.${pathname === '/' ? '/index.html' : pathname}`);
+  const suffix = relative(projectRoot, target);
+  if (suffix === '' || suffix.startsWith(`..${sep}`) || suffix === '..') return null;
+  if (suffix === 'main.mjs' || suffix === 'renderer-preload.cjs' || suffix === 'preload.cjs') {
+    return null;
+  }
+  if (suffix === '.git' || suffix.startsWith(`.git${sep}`) || suffix.startsWith(`node_modules${sep}`)) {
+    return null;
+  }
+  return target;
+}
+
+function parseRange(header, size) {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(String(header || '').trim());
+  if (!match) return null;
+  let start;
+  let end;
+  if (match[1] === '') {
+    const suffix = Number(match[2]);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return null;
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(match[1]);
+    end = match[2] === '' ? size - 1 : Number(match[2]);
+  }
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || start >= size) {
+    return null;
+  }
+  return { start, end: Math.min(end, size - 1) };
+}
+
+async function serveStatic(request, response) {
+  let pathname = '';
+  try {
+    pathname = new URL(request.url || '/', 'http://127.0.0.1').pathname;
+  } catch {}
+  const path = pathname === '/videos.json'
+    ? videosConfigPath
+    : resolveStaticPath(request.url || '/');
+  if (!path) {
+    response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    response.end('Not found');
+    return;
+  }
+  try {
+    const body = await readFile(path);
+    const contentType = mimeTypes.get(extname(path).toLowerCase()) || 'application/octet-stream';
+    const range = parseRange(request.headers.range, body.length);
+    if (range) {
+      const chunk = body.subarray(range.start, range.end + 1);
+      response.writeHead(206, {
+        'Content-Type': contentType,
+        'Content-Length': chunk.length,
+        'Accept-Ranges': 'bytes',
+        'Content-Range': `bytes ${range.start}-${range.end}/${body.length}`,
+        'Cache-Control': 'no-cache',
+      });
+      response.end(request.method === 'HEAD' ? undefined : chunk);
+      return;
+    }
+    response.writeHead(200, {
+      'Content-Type': contentType,
+      'Content-Length': body.length,
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'no-cache',
+    });
+    response.end(request.method === 'HEAD' ? undefined : body);
+  } catch {
+    response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    response.end('Not found');
+  }
+}
+
+async function startStaticServer() {
+  staticServer = createServer((request, response) => {
+    void serveStatic(request, response);
+  });
+  await new Promise((resolveListening, reject) => {
+    staticServer.once('error', reject);
+    staticServer.listen(0, '127.0.0.1', resolveListening);
+  });
+  return `http://127.0.0.1:${staticServer.address().port}/`;
+}
+
+async function runSmokeTest(window) {
+  const deadline = Date.now() + 35_000;
+  while (Date.now() < deadline) {
+    const state = await window.webContents.executeJavaScript(`(() => ({
+      loading: document.body.classList.contains('loading'),
+      electron: Boolean(window.cinemaDesktop?.isElectron),
+      player: window.cinemaPlayer?.debugState?.() || null,
+      lighting: window.cinemaScreenLightingStats || null,
+    }))()`).catch(() => null);
+    if (!state?.loading && state?.electron && state.player?.attached
+      && state.player?.readyState > 0 && state.player?.quality && state.player?.frameReady
+      && state.player?.spatialAudio?.ready
+      && state.lighting?.enabled) {
+      const startupPaused = state.player.paused === true;
+      const startupRestoredPosition = Number(state.player.currentTime) || 0;
+      await window.webContents.executeJavaScript('window.cinemaPlayer.play()');
+      await new Promise((resolveWait) => setTimeout(resolveWait, 1400));
+      const audioTarget = Math.max(
+        0,
+        Math.min(
+          Number(state.player.duration || Number.POSITIVE_INFINITY) - 10,
+          Number(state.player.currentTime || 0) + 120,
+        ),
+      );
+      await window.webContents.executeJavaScript(
+        `window.cinemaPlayer.seek(${Math.max(0, audioTarget)})`,
+      );
+      await new Promise((resolveWait) => setTimeout(resolveWait, 2600));
+      const audioProbe = await window.webContents.executeJavaScript(
+        'window.cinemaPlayer.debugState().spatialAudio',
+      );
+      const uiState = await window.webContents.executeJavaScript(`(() => {
+        const quality = document.querySelector('.dock__quality');
+        const stand = document.querySelector('.dock__stand');
+        return {
+          hasProgress: Boolean(document.querySelector('.player-progress__seek')),
+          progressMax: Number(document.querySelector('.player-progress__seek')?.max) || 0,
+          hasKeys: Boolean(document.querySelector('.keys')),
+          hasTickets: Boolean(document.querySelector('.tickets')),
+          hasSeatStatus: Boolean(document.querySelector('.dock__status')),
+          hasMeta: Boolean(document.querySelector('.dock__meta')),
+          hasDividers: document.querySelectorAll('.dock__divider').length > 0,
+          panelTitle: document.querySelector('.panel__title')?.textContent || '',
+          panelMeta: document.querySelector('.panel__meta')?.textContent || '',
+          legends: [...document.querySelectorAll('.legend__item')].map((item) => item.textContent.trim()),
+          firstSeatLabel: document.querySelector('.map__seat')?.getAttribute('aria-label') || '',
+          rowLabels: [...document.querySelectorAll('.map__row')].map((item) => item.textContent.trim()),
+          qualityLabel: document.querySelector('.dock__quality')?.textContent || '',
+          qualityLoginBadges: document.querySelectorAll('.quality-menu .needs-login').length,
+          qualityBeforeStand: Boolean(quality && stand
+            && (quality.compareDocumentPosition(stand) & Node.DOCUMENT_POSITION_FOLLOWING)),
+          previousBeforePlay: Boolean(document.querySelector('.dock__previous')
+            && document.querySelector('.dock__previous').compareDocumentPosition(document.querySelector('.dock__play'))
+            & Node.DOCUMENT_POSITION_FOLLOWING),
+          nextAfterPlay: Boolean(document.querySelector('.dock__next')
+            && document.querySelector('.dock__play').compareDocumentPosition(document.querySelector('.dock__next'))
+            & Node.DOCUMENT_POSITION_FOLLOWING),
+          playlistAfterVolume: Boolean(document.querySelector('.dock__playlist')
+            && document.querySelector('.dock__sound').compareDocumentPosition(document.querySelector('.dock__playlist'))
+            & Node.DOCUMENT_POSITION_FOLLOWING),
+          oldPromptAbsent: !document.body.innerText.includes('Pick a seat to see its view'),
+        };
+      })()`);
+      const image = await window.webContents.capturePage();
+      const screenshot = join(app.getPath('temp'), 'cinema-seat-smoke.png');
+      await writeFile(screenshot, image.toPNG());
+      const originalConfigText = await readFile(videosConfigPath, 'utf8');
+      const originalConfig = JSON.parse(originalConfigText);
+      const updatedConfig = structuredClone(originalConfig);
+      const originalFirstTitle = String(updatedConfig.sources[0]?.title || '');
+      updatedConfig.sources[0].title = `${originalFirstTitle} · 热更新`;
+      await writeFile(videosConfigPath, `${JSON.stringify(updatedConfig, null, 2)}\n`);
+      let hotUpdateTitle = '';
+      for (let attempt = 0; attempt < 40; attempt++) {
+        hotUpdateTitle = await window.webContents.executeJavaScript(
+          'window.cinemaPlayer.debugState().sourceTitle',
+        );
+        if (hotUpdateTitle.includes('热更新')) break;
+        await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+      }
+      await writeFile(videosConfigPath, originalConfigText);
+      let restoredConfigTitle = '';
+      for (let attempt = 0; attempt < 40; attempt++) {
+        restoredConfigTitle = await window.webContents.executeJavaScript(
+          'window.cinemaPlayer.debugState().sourceTitle',
+        );
+        if (restoredConfigTitle === originalFirstTitle) break;
+        await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+      }
+      const hotUpdate = {
+        path: videosConfigPath,
+        updatedTitle: hotUpdateTitle,
+        restoredTitle: restoredConfigTitle,
+        originalTitle: originalFirstTitle,
+        keptPlaying: await window.webContents.executeJavaScript(
+          'window.cinemaPlayer.debugState().sourceIndex === 0',
+        ),
+      };
+      const bilibiliLoggedIn = await hasBilibiliLogin();
+      const qualityProbe = await window.webContents.executeJavaScript(`(async (loginAvailable) => {
+        const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
+        const before = window.cinemaPlayer.debugState();
+        const choose = async (target) => {
+          if (!loginAvailable) {
+            await window.cinemaPlayer.setQuality(target);
+            return;
+          }
+          const quality = document.querySelector('.dock__quality');
+          const menu = document.querySelector('.quality-menu');
+          quality.click();
+          await wait(240);
+          menu.querySelector('[data-quality="' + target + '"]')?.click();
+        };
+        const waitForQuality = async (target) => {
+          let state = window.cinemaPlayer.debugState();
+          for (let attempt = 0; attempt < 40; attempt++) {
+            await wait(250);
+            state = window.cinemaPlayer.debugState();
+            if (state.qualityStatus === 'confirmed' && state.quality === target) break;
+          }
+          return state;
+        };
+        const targets = loginAvailable ? [32, 16, 80, 16] : [32, 16];
+        const transitions = [];
+        for (const target of targets) {
+          await choose(target);
+          const state = await waitForQuality(target);
+          transitions.push({
+            target,
+            quality: state.quality,
+            status: state.qualityStatus,
+            width: state.width,
+            height: state.height,
+          });
+        }
+        const lower = transitions[0];
+        const restored = transitions[transitions.length - 1];
+        const high = transitions.find((item) => item.target === 80) || null;
+        return {
+          before: {
+            quality: before.quality,
+            width: before.width,
+            height: before.height,
+          },
+          usedUi: loginAvailable,
+          transitions,
+          lowerTarget: lower?.target,
+          lowerQuality: lower.quality,
+          lowerStatus: lower.status,
+          lowerWidth: lower.width,
+          lowerHeight: lower.height,
+          highTarget: high?.target ?? null,
+          highQuality: high?.quality ?? null,
+          highStatus: high?.status ?? null,
+          highWidth: high?.width ?? 0,
+          highHeight: high?.height ?? 0,
+          restoreTarget: restored?.target,
+          restoredQuality: restored.quality,
+          restoredStatus: restored.status,
+          width: restored.width,
+          height: restored.height,
+          label: document.querySelector('.dock__quality')?.textContent || '',
+          loginOptions: (restored.qualityOptions || [])
+            .filter((option) => option.loginRequired || option.memberRequired)
+            .map((option) => option.quality),
+        };
+      })(${JSON.stringify(bilibiliLoggedIn)})`);
+      const framesBeforeFourDToggle = await window.webContents.executeJavaScript(
+        'window.cinemaScreenLightingStats.frameCount',
+      );
+      await window.webContents.executeJavaScript(`document.querySelector('.dock__fx').click()`);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+      const fourDOffState = await window.webContents.executeJavaScript(`(() => ({
+        buttonOff: document.querySelector('.dock__fx').getAttribute('aria-pressed') === 'false',
+        lightingOn: window.cinemaScreenLightingStats.enabled,
+        frames: window.cinemaScreenLightingStats.frameCount,
+        appliedFrames: window.cinemaScreenLightingStats.appliedFrameCount,
+      }))()`);
+      const fourDOff = fourDOffState.buttonOff && fourDOffState.lightingOn
+        && fourDOffState.frames >= framesBeforeFourDToggle;
+      await window.webContents.executeJavaScript(`document.querySelector('.dock__fx').click()`);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 220));
+      const fourDOn = await window.webContents.executeJavaScript(`(() => (
+        document.querySelector('.dock__fx').getAttribute('aria-pressed') === 'true'
+          && window.cinemaScreenLightingStats.enabled
+      ))()`);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 1700));
+      const screenLightingAfterToggle = await window.webContents.executeJavaScript(`(() => ({
+        frames: window.cinemaScreenLightingStats.frameCount,
+        appliedFrames: window.cinemaScreenLightingStats.appliedFrameCount,
+      }))()`);
+      const popoverState = await window.webContents.executeJavaScript(`(async () => {
+        const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
+        const volumeControl = document.querySelector('.volume-control');
+        const volume = document.querySelector('.volume-popover');
+        const volumeSlider = volume.querySelector('.volume-slider');
+        const sound = document.querySelector('.dock__sound');
+        sound.click();
+        const volumeOpened = !volume.hidden;
+        const volumeSliderStyle = getComputedStyle(volumeSlider);
+        const volumeSliderBox = volumeSlider.getBoundingClientRect();
+        const volumeVertical = volumeSliderStyle.writingMode.includes('vertical')
+          && volumeSliderBox.height > volumeSliderBox.width;
+        volumeControl.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true }));
+        await wait(180);
+        const volumeClosed = volume.hidden;
+        const quality = document.querySelector('.dock__quality');
+        const qualityMenu = document.querySelector('.quality-menu');
+        quality.click();
+        const qualityOpened = !qualityMenu.hidden;
+        qualityMenu.querySelector('[data-quality="80"]')
+          ?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+        const qualitySurvivesPointerDown = !qualityMenu.hidden;
+        quality.click();
+        const qualityClosed = qualityMenu.hidden;
+        const playlist = document.querySelector('.dock__playlist');
+        const playlistPopover = document.querySelector('.playlist-popover');
+        playlist.click();
+        const playlistOpened = !playlistPopover.hidden;
+        const playlistItems = playlistPopover.querySelectorAll('[data-index]').length;
+        const playlistGroups = playlistPopover.querySelectorAll('.playlist-group').length;
+        const firstGroup = playlistPopover.querySelector('.playlist-group');
+        const firstGroupButton = firstGroup?.querySelector('.playlist-group__button');
+        const firstGroupChildren = firstGroup?.querySelector('.playlist-group__children');
+        const groupInitiallyCollapsed = firstGroupChildren?.hidden === true;
+        firstGroupButton?.click();
+        const groupExpanded = firstGroupButton?.getAttribute('aria-expanded') === 'true'
+          && firstGroupChildren?.hidden === false;
+        firstGroupButton?.click();
+        const groupCollapsedAgain = firstGroupButton?.getAttribute('aria-expanded') === 'false'
+          && firstGroupChildren?.hidden === true;
+        const playlistScrollbar = getComputedStyle(playlistPopover).scrollbarWidth;
+        playlist.click();
+        const playlistClosed = playlistPopover.hidden;
+        return {
+          volumeOpened,
+          volumeClosed,
+          volumeVertical,
+          qualityOpened,
+          qualitySurvivesPointerDown,
+          qualityClosed,
+          playlistOpened,
+          playlistItems,
+          playlistGroups,
+          groupInitiallyCollapsed,
+          groupExpanded,
+          groupCollapsedAgain,
+          playlistScrollbar,
+          playlistClosed,
+        };
+      })()`);
+      const shellToggleState = await window.webContents.executeJavaScript(`(async () => {
+        const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
+        const shell = document.querySelector('.player-shell');
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        const hidden = shell.classList.contains('is-hidden');
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await wait(30);
+        return { hidden, shown: !shell.classList.contains('is-hidden') };
+      })()`);
+      const spaceKeyState = await window.webContents.executeJavaScript(`(() => {
+        const play = document.querySelector('.dock__play');
+        const progress = document.querySelector('.player-progress__seek');
+        play.focus();
+        const keydown = new KeyboardEvent('keydown', {
+          key: ' ', code: 'Space', bubbles: true, cancelable: true,
+        });
+        const keyup = new KeyboardEvent('keyup', {
+          key: ' ', code: 'Space', bubbles: true, cancelable: true,
+        });
+        const state = {
+          keydownPrevented: !play.dispatchEvent(keydown),
+          keyupPrevented: !play.dispatchEvent(keyup),
+        };
+        const buttonStyle = getComputedStyle(play);
+        progress.focus();
+        const progressStyle = getComputedStyle(progress);
+        return {
+          ...state,
+          buttonOutline: buttonStyle.outlineStyle,
+          buttonBorderWidth: buttonStyle.borderTopWidth,
+          progressOutline: progressStyle.outlineStyle,
+          progressBorderWidth: progressStyle.borderTopWidth,
+        };
+      })()`);
+      const seekBefore = await window.webContents.executeJavaScript(
+        'window.cinemaPlayer.debugState().currentTime',
+      );
+      let electronInputPrevented = false;
+      const dispatchElectronInput = (key) => {
+        handleElectronPlayerInput({
+          preventDefault() {
+            electronInputPrevented = true;
+          },
+        }, {
+          type: 'keyDown',
+          key,
+          control: false,
+          alt: false,
+          meta: false,
+          isAutoRepeat: false,
+        });
+      };
+      dispatchElectronInput('ArrowRight');
+      await new Promise((resolveWait) => setTimeout(resolveWait, 600));
+      const seekAfter = await window.webContents.executeJavaScript(
+        'window.cinemaPlayer.debugState().currentTime',
+      );
+      dispatchElectronInput('ArrowDown');
+      await new Promise((resolveWait) => setTimeout(resolveWait, 350));
+      const volumeDown = await window.webContents.executeJavaScript(
+        'window.cinemaPlayer.debugState().volume',
+      );
+      const volumeVisibleAfterDown = await window.webContents.executeJavaScript(
+        `!document.querySelector('.volume-popover').hidden`,
+      );
+      dispatchElectronInput('ArrowUp');
+      await new Promise((resolveWait) => setTimeout(resolveWait, 350));
+      const volumeUp = await window.webContents.executeJavaScript(
+        'window.cinemaPlayer.debugState().volume',
+      );
+      const volumeVisibleAfterUp = await window.webContents.executeJavaScript(
+        `!document.querySelector('.volume-popover').hidden`,
+      );
+      await new Promise((resolveWait) => setTimeout(resolveWait, 1000));
+      const volumeHiddenAfterDelay = await window.webContents.executeJavaScript(
+        `document.querySelector('.volume-popover').hidden`,
+      );
+      handleElectronPlayerInput({
+        preventDefault() {
+          electronInputPrevented = true;
+        },
+      }, {
+        type: 'keyDown',
+        key: 'h',
+        control: true,
+        alt: false,
+        meta: false,
+        isAutoRepeat: false,
+      });
+      const fullScreenEntered = window.isFullScreen();
+      handleElectronPlayerInput({
+        preventDefault() {
+          electronInputPrevented = true;
+        },
+      }, {
+        type: 'keyDown',
+        key: 'h',
+        control: true,
+        alt: false,
+        meta: false,
+        isAutoRepeat: false,
+      });
+      const fullScreenExited = !window.isFullScreen();
+      handleElectronPlayerInput({
+        preventDefault() {
+          electronInputPrevented = true;
+        },
+      }, {
+        type: 'keyDown',
+        key: 'y',
+        control: true,
+        alt: false,
+        meta: false,
+        isAutoRepeat: false,
+      });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 250));
+      const curtainOn = await window.webContents.executeJavaScript(`(() => {
+        const surface = document.querySelector('.cinema-screen-surface');
+        const view = document.querySelector('.cinema-bilibili-webview');
+        return {
+          classOn: surface?.classList.contains('has-curtain') || false,
+          dataOn: surface?.dataset.curtain === '1',
+          clip: view ? getComputedStyle(view).clipPath : '',
+        };
+      })()`);
+      handleElectronPlayerInput({
+        preventDefault() {
+          electronInputPrevented = true;
+        },
+      }, {
+        type: 'keyDown',
+        key: 'y',
+        control: true,
+        alt: false,
+        meta: false,
+        isAutoRepeat: false,
+      });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 250));
+      const curtainOff = await window.webContents.executeJavaScript(`(() => {
+        const surface = document.querySelector('.cinema-screen-surface');
+        const view = document.querySelector('.cinema-bilibili-webview');
+        return {
+          classOff: !surface?.classList.contains('has-curtain'),
+          dataOff: surface?.dataset.curtain === '0',
+          clip: view ? getComputedStyle(view).clipPath : '',
+        };
+      })()`);
+      const keyboardState = {
+        electronInputPrevented,
+        seekDelta: Number(seekAfter) - Number(seekBefore),
+        volumeDown,
+        volumeUp,
+        volumeVisibleAfterDown,
+        volumeVisibleAfterUp,
+        volumeHiddenAfterDelay,
+        fullScreenEntered,
+        fullScreenExited,
+        curtainOn,
+        curtainOff,
+      };
+      await window.webContents.executeJavaScript('window.cinemaPlayer.pause()');
+      await new Promise((resolveWait) => setTimeout(resolveWait, 450));
+      const paused = await window.webContents.executeJavaScript('window.cinemaPlayer.debugState().paused');
+      await window.webContents.executeJavaScript('window.cinemaPlayer.setMuted(true)');
+      await new Promise((resolveWait) => setTimeout(resolveWait, 250));
+      const muted = await window.webContents.executeJavaScript('window.cinemaPlayer.debugState().muted');
+      await window.webContents.executeJavaScript('window.cinemaPlayer.seek(12)');
+      await new Promise((resolveWait) => setTimeout(resolveWait, 550));
+      const seekedTo = await window.webContents.executeJavaScript('window.cinemaPlayer.debugState().currentTime');
+      await window.webContents.executeJavaScript(`
+        window.cinemaPlayer.setMuted(false);
+        window.cinemaPlayer.play();
+      `);
+      const episodeNavigation = await window.webContents.executeJavaScript(`(async () => {
+        const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
+        const webview = document.querySelector('.cinema-bilibili-webview');
+        const waitForSource = async (index) => {
+          let state = window.cinemaPlayer.debugState();
+          for (let attempt = 0; attempt < 60; attempt++) {
+            await wait(250);
+            state = window.cinemaPlayer.debugState();
+            if (state.sourceIndex === index && state.frameReady) break;
+          }
+          return state;
+        };
+        document.querySelector('.dock__next').click();
+        const nextHiddenImmediately = Number(getComputedStyle(webview).opacity) === 0;
+        const nextState = await waitForSource(1);
+        const nextVisibleAfterReady = Number(getComputedStyle(webview).opacity) === 1;
+        document.querySelector('.dock__previous').click();
+        const previousHiddenImmediately = Number(getComputedStyle(webview).opacity) === 0;
+        const previousState = await waitForSource(0);
+        const previousVisibleAfterReady = Number(getComputedStyle(webview).opacity) === 1;
+        return {
+          nextIndex: nextState.sourceIndex,
+          previousIndex: previousState.sourceIndex,
+          nextHiddenImmediately,
+          previousHiddenImmediately,
+          nextVisibleAfterReady,
+          previousVisibleAfterReady,
+          nextLatencyMs: nextState.readyLatencyMs,
+          previousLatencyMs: previousState.readyLatencyMs,
+        };
+      })()`);
+      const autoNext = await window.webContents.executeJavaScript(`(async () => {
+        const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
+        const player = window.cinemaPlayer;
+        const before = player.sourceIndex;
+        player.handleGuestEvent({
+          type: 'edge',
+          playbackId: player.state.playbackId,
+          currentTime: Number(player.state.currentTime) || 0,
+          duration: Number(player.state.duration) || 0,
+        });
+        let after = before;
+        for (let attempt = 0; attempt < 60; attempt++) {
+          await wait(250);
+          after = player.sourceIndex;
+          if (after !== before && player.frameReady) {
+            await wait(80);
+            break;
+          }
+        }
+        return {
+          before,
+          after,
+          frameReady: player.frameReady,
+          visible: Number(getComputedStyle(document.querySelector('.cinema-bilibili-webview')).opacity) === 1,
+        };
+      })()`);
+      if (persistenceSmoke) {
+        await new Promise((resolveWait) => setTimeout(resolveWait, 1200));
+      }
+      const savedPlayback = persistenceSmoke ? await loadStoredPlaybackState() : null;
+      const houseLighting = await window.webContents.executeJavaScript(`(async () => {
+        const player = window.cinemaPlayer;
+        player.publishState({
+          ...player.state,
+          attached: true,
+          paused: false,
+          ended: false,
+        }, true);
+        const playing = window.cinemaHouseLightStats.target;
+        player.publishState({
+          ...player.state,
+          attached: true,
+          paused: true,
+          ended: false,
+        }, true);
+        const paused = window.cinemaHouseLightStats.target;
+        player.publishState({
+          ...player.state,
+          attached: true,
+          paused: true,
+          ended: true,
+        }, true);
+        const ended = window.cinemaHouseLightStats.target;
+        player.publishState({
+          ...player.state,
+          attached: false,
+          paused: true,
+          ended: false,
+        }, true);
+        const betweenEpisodes = window.cinemaHouseLightStats.target;
+        return { playing, paused, ended, betweenEpisodes };
+      })()`);
+      const controls = { fourDOff, fourDOn, paused, muted, seekedTo };
+      const ok = audioProbe?.ready
+        && startupPaused
+        && (!persistenceSmoke
+          || (state.player.restoredFromPersistence
+            && Math.abs(startupRestoredPosition - persistenceSmokePosition) < 4
+            && savedPlayback?.bvid
+            && savedPlayback?.page >= 1))
+        && fourDOff && fourDOn && fourDOffState.frames > 0 && fourDOffState.appliedFrames > 0
+        && screenLightingAfterToggle.frames >= framesBeforeFourDToggle + 2
+        && screenLightingAfterToggle.appliedFrames > 0
+        && paused && muted && Math.abs(Number(seekedTo) - 12) < 3
+        && uiState.hasProgress && uiState.progressMax > 0
+        && !uiState.hasKeys && !uiState.hasTickets && !uiState.hasSeatStatus
+        && !uiState.hasMeta && !uiState.hasDividers && !uiState.panelMeta.includes('Bilibili')
+        && uiState.panelTitle !== 'Choose your seats'
+        && uiState.legends.join('|') === '空座|已选|最佳观影区'
+        && uiState.firstSeatLabel.startsWith('1排1号')
+        && uiState.rowLabels.length > 0
+        && uiState.rowLabels.every((label) => /^\d+$/.test(label))
+        && uiState.qualityLabel !== '--'
+        && uiState.qualityBeforeStand && uiState.previousBeforePlay && uiState.nextAfterPlay
+        && uiState.playlistAfterVolume && uiState.oldPromptAbsent
+        && popoverState.volumeOpened && popoverState.volumeClosed && popoverState.volumeVertical
+        && popoverState.qualityOpened && popoverState.qualityClosed
+        && popoverState.qualitySurvivesPointerDown
+        && popoverState.playlistOpened && popoverState.playlistItems > 1 && popoverState.playlistClosed
+        && popoverState.playlistGroups > 0
+        && popoverState.groupInitiallyCollapsed && popoverState.groupExpanded
+        && popoverState.groupCollapsedAgain && popoverState.playlistScrollbar === 'none'
+        && hotUpdate.updatedTitle.includes('热更新')
+        && hotUpdate.restoredTitle === hotUpdate.originalTitle
+        && hotUpdate.keptPlaying
+        && qualityProbe.lowerStatus === 'confirmed' && qualityProbe.lowerQuality === qualityProbe.lowerTarget
+        && qualityProbe.restoredStatus === 'confirmed'
+        && qualityProbe.restoredQuality === qualityProbe.restoreTarget
+        && (!bilibiliLoggedIn
+          || (qualityProbe.highStatus === 'confirmed'
+            && qualityProbe.highQuality === 80
+            && qualityProbe.highWidth > 0
+            && qualityProbe.highHeight >= 1080))
+        && qualityProbe.width > 0 && qualityProbe.height > 0
+        && qualityProbe.label === uiState.qualityLabel
+        && episodeNavigation.nextIndex === 1 && episodeNavigation.previousIndex === 0
+        && episodeNavigation.nextHiddenImmediately && episodeNavigation.previousHiddenImmediately
+        && episodeNavigation.nextVisibleAfterReady && episodeNavigation.previousVisibleAfterReady
+        && episodeNavigation.nextLatencyMs > 0 && episodeNavigation.nextLatencyMs < 5000
+        && episodeNavigation.previousLatencyMs > 0 && episodeNavigation.previousLatencyMs < 5000
+        && autoNext.before === 0 && autoNext.after === 1
+        && autoNext.frameReady && autoNext.visible
+        && houseLighting.playing === 1 && houseLighting.paused === 1
+        && houseLighting.ended === 0 && houseLighting.betweenEpisodes === 0
+        && shellToggleState.hidden && shellToggleState.shown
+        && spaceKeyState.keydownPrevented && spaceKeyState.keyupPrevented
+        && spaceKeyState.buttonOutline === 'none' && Number.parseFloat(spaceKeyState.buttonBorderWidth) === 0
+        && spaceKeyState.progressOutline === 'none' && Number.parseFloat(spaceKeyState.progressBorderWidth) === 0
+        && keyboardState.electronInputPrevented
+        && keyboardState.seekDelta >= 4 && keyboardState.seekDelta <= 8
+        && Math.abs(keyboardState.volumeDown - 0.9) < 0.06
+        && Math.abs(keyboardState.volumeUp - 1) < 0.06
+        && keyboardState.volumeVisibleAfterDown && keyboardState.volumeVisibleAfterUp
+        && keyboardState.volumeHiddenAfterDelay
+        && keyboardState.fullScreenEntered && keyboardState.fullScreenExited
+        && keyboardState.curtainOn.classOn && keyboardState.curtainOn.dataOn
+        && keyboardState.curtainOn.clip.includes('9%')
+        && keyboardState.curtainOff.classOff && keyboardState.curtainOff.dataOff
+        && !keyboardState.curtainOff.clip.includes('9%');
+      console.log(JSON.stringify({
+        ok,
+        screenshot,
+        state,
+        startupPaused,
+        startupRestoredPosition,
+        savedPlayback,
+        controls,
+        audioProbe,
+        uiState,
+        popoverState,
+        hotUpdate,
+        qualityProbe,
+        screenLightingAfterToggle,
+        episodeNavigation,
+        autoNext,
+        houseLighting,
+        shellToggleState,
+        spaceKeyState,
+        keyboardState,
+      }));
+      if (ok) {
+        window.close();
+        setTimeout(() => app.exit(0), 1200);
+      } else {
+        app.exit(1);
+      }
+      return;
+    }
+    await new Promise((resolveWait) => setTimeout(resolveWait, 500));
+  }
+  const state = await window.webContents.executeJavaScript(`(() => ({
+    loading: document.body.classList.contains('loading'),
+    electron: Boolean(window.cinemaDesktop?.isElectron),
+    player: window.cinemaPlayer?.debugState?.() || null,
+    lighting: window.cinemaScreenLightingStats || null,
+  }))()`).catch(() => null);
+  console.error(JSON.stringify({ ok: false, state }));
+  app.exit(1);
+}
+
+function createMainWindow(url) {
+  const window = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 900,
+    minHeight: 620,
+    show: false,
+    backgroundColor: '#000000',
+    icon: appIconPath,
+    title: 'Cinema Seat',
+    webPreferences: {
+      preload: rendererPreload,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webviewTag: true,
+      backgroundThrottling: false,
+      additionalArguments: [
+        ...(smokeTest ? ['--cinema-smoke-test'] : []),
+        ...(persistenceSmoke ? ['--cinema-persistence-test'] : []),
+      ],
+    },
+  });
+  window.setMenu(null);
+  installWebviewPolicy(window);
+  window.webContents.on('before-input-event', handleElectronPlayerInput);
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.once('closed', () => {
+    if (mainWindow === window) mainWindow = null;
+  });
+  window.loadURL(url);
+  if (smokeTest) {
+    window.setOpacity(0.01);
+    window.setSkipTaskbar(true);
+    window.showInactive();
+  }
+  window.once('ready-to-show', () => {
+    if (!smokeTest) {
+      window.maximize();
+      window.show();
+    }
+  });
+  if (smokeTest) void runSmokeTest(window);
+  return window;
+}
+
+function createDesktopShortcut(
+  shortcutPath = join(app.getPath('desktop'), 'Cinema Seat.lnk'),
+) {
+  if (process.platform !== 'win32') return null;
+  const args = app.isPackaged ? '' : `"${projectRoot}"`;
+  const operation = existsSync(shortcutPath) ? 'update' : 'create';
+  const written = shell.writeShortcutLink(shortcutPath, operation, {
+    target: process.execPath,
+    args,
+    cwd: projectRoot,
+    description: 'Cinema Seat',
+    icon: appIconPath,
+    iconIndex: 0,
+    appUserModelId: 'com.cinema.seat',
+  });
+  return written ? shortcutPath : null;
+}
+
+ipcMain.handle('cinema-bilibili:login-status', () => hasBilibiliLogin());
+ipcMain.handle('cinema-bilibili:open-login', () => openBilibiliLogin(mainWindow));
+ipcMain.handle('cinema-bilibili:set-quality', (_event, qn) => setBilibiliQuality(Number(qn)));
+ipcMain.handle('cinema-playback:load', () => loadStoredPlaybackState());
+ipcMain.on('cinema-playback:save', (event, state) => {
+  if (mainWindow && event.sender === mainWindow.webContents) schedulePlaybackStateSave(state);
+});
+ipcMain.on('cinema-playback:flush', (event, state) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return;
+  schedulePlaybackStateSave(state);
+  flushPlaybackStateSync();
+});
+ipcMain.on('cinema:video-ready', () => restartScreenLighting());
+
+app.whenReady().then(async () => {
+  app.setAppUserModelId('com.cinema.seat');
+  configureBilibiliSession();
+  Menu.setApplicationMenu(null);
+  await prepareVideosConfig();
+  await seedPersistenceSmokeState();
+  const url = await startStaticServer();
+  mainWindow = createMainWindow(url);
+  if (createShortcutRequested) {
+    const shortcut = createDesktopShortcut(
+      process.env.CINEMA_SEAT_SHORTCUT_PATH?.trim() || undefined,
+    );
+    if (shortcut) console.log(`Desktop shortcut: ${shortcut}`);
+    else console.warn('Cinema Seat desktop shortcut was not created');
+  }
+}).catch((error) => {
+  console.error('Cinema Seat startup failed', error);
+  app.exit(1);
+});
+
+app.on('window-all-closed', () => app.quit());
+app.on('before-quit', () => {
+  stopVideosConfigWatcher();
+  flushPlaybackStateSync();
+  stopScreenLighting();
+  staticServer?.close();
+  staticServer = null;
+});

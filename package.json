@@ -1,0 +1,18 @@
+{
+  "name": "cinema-seat",
+  "version": "1.0.0",
+  "description": "A local desktop cinema for Bilibili playback and seat selection",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "main.mjs",
+  "scripts": {
+    "start": "electron . --create-desktop-shortcut",
+    "dev": "electron .",
+    "shortcut": "electron . --create-desktop-shortcut",
+    "smoke": "electron . --smoke-test"
+  },
+  "devDependencies": {
+    "electron": "45.5.0"
+  }
+}

@@ -55,6 +55,10 @@ export class Film {
     if (instant) filmColors.forEach((c, i) => c.copy(this.targets[i]));
   }
 
+  clearExternalLight() {
+    this.targets.forEach((target) => target.set(0.012, 0.01, 0.008));
+  }
+
   // Flashes reach the room at once, and fade out a little slower, like a real screen's light.
   update(dt) {
     const average = filmAverage.value.set(0, 0, 0);

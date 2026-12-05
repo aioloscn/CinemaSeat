@@ -12,6 +12,15 @@ contextBridge.exposeInMainWorld('cinemaDesktop', Object.freeze({
   savePlaybackState: (state) => ipcRenderer.send('cinema-playback:save', state),
   flushPlaybackState: (state) => ipcRenderer.send('cinema-playback:flush', state),
   signalVideoReady: () => ipcRenderer.send('cinema:video-ready'),
+  publishSnapshot: (snapshot) => ipcRenderer.send('cinema:snapshot-publish', snapshot),
+  getSnapshotStatus: () => ipcRenderer.invoke('cinema:snapshot-status'),
+  syncAudience: () => ipcRenderer.invoke('cinema:audience-sync'),
+  onAudienceEvent: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('cinema:audience-event', handler);
+    return () => ipcRenderer.removeListener('cinema:audience-event', handler);
+  },
   onScreenLightFrame: (callback) => {
     if (typeof callback !== 'function') return () => {};
     const handler = (_event, payload) => callback(payload);

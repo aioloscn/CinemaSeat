@@ -73,7 +73,6 @@ export class SeatMap {
 
     // The seats.
     this.nodes = SEATS.map((seat) => {
-      const taken = isTaken(seat);
       const node = el('rect', {
         x: -3.8,
         y: -3.5,
@@ -81,9 +80,9 @@ export class SeatMap {
         height: 7,
         rx: 1.8,
         transform: `translate(${px(seat.position.x).toFixed(2)} ${py(seat.position.z).toFixed(2)}) rotate(${((-seat.angle * 180) / Math.PI).toFixed(2)})`,
-        class: `map__seat${taken ? ' is-taken' : ''}${isBest(seat) ? ' is-best' : ''}`,
+        class: `map__seat${isBest(seat) ? ' is-best' : ''}`,
         'data-index': seat.index,
-        'aria-label': `${seat.row + 1}排${seat.number}号${taken ? '，已选' : ''}${isBest(seat) ? '，最佳观影区' : ''}`,
+        'aria-label': `${seat.row + 1}排${seat.number}座${isBest(seat) ? '，最佳观影区' : ''}`,
       });
       svg.append(node);
       return node;
@@ -115,5 +114,14 @@ export class SeatMap {
   setHovered(index) {
     this.nodes.forEach((node) => node.classList.remove('is-hovered'));
     if (index !== null) this.nodes[index].classList.add('is-hovered');
+  }
+
+  setTaken(index, taken) {
+    const node = this.nodes[index];
+    const seat = SEATS[index];
+    if (!node || !seat) return;
+    node.classList.toggle('is-taken', Boolean(taken));
+    node.setAttribute('aria-label', `${seat.row + 1}排${seat.number}座`
+      + `${taken ? '，已入座' : ''}${isBest(seat) ? '，最佳观影区' : ''}`);
   }
 }

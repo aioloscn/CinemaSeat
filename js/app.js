@@ -84,7 +84,7 @@ function progress(value, duration = 0.45) {
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 // Where the seat map is a sheet over the view (css/base.css).
 const sheetLayout = window.matchMedia('(max-width: 900px), (max-height: 720px)');
-const seatName = (seat) => `${ROW_NUMBERS[seat.row]}排 · ${seat.number}号`;
+const seatName = (seat) => `${ROW_NUMBERS[seat.row]}排${seat.number}座`;
 
 async function start() {
   // three.js and the demo's code have loaded.
@@ -104,8 +104,18 @@ async function start() {
   await film.loadPoster('assets/charge-poster.jpg');
   progress(60);
   const { room, showFilm, screen } = buildRoom({ poster: film.poster, video: film.texture });
+  let rig = null;
+  let map = null;
+  let hovered = null;
   const seats = new Seats();
-  const audience = new Audience();
+  const audience = new Audience({
+    getExcludedSeatIndices: () => (rig?.seat ? [rig.seat.index] : []),
+    onSeatChange: ({ seat, occupied }) => {
+      seats.setFolded(seat.index, !occupied, { duration: occupied ? 0.38 : 0.5 });
+      map?.setTaken(seat.index, occupied);
+      if (hovered === seat.index) setHovered(null);
+    },
+  });
   const effects = new Effects();
   scene.add(room, seats.group, audience.group, effects.group);
 
@@ -154,7 +164,7 @@ async function start() {
   houseDim.value = 1;
   progress(72);
 
-  const rig = new Rig(camera, { fade: dom.fade });
+  rig = new Rig(camera, { fade: dom.fade });
   const cues = new CueTrack(effects, rig);
   const audio = new CinemaAudio(dom.video);
   const preview = new SeatPreview(renderer, scene, dom.previewWindow);
@@ -190,11 +200,42 @@ async function start() {
   }
 
   let toastTimer;
-  function toast(text) {
+  function toast(text, duration = 2600) {
     dom.toast.textContent = text;
     dom.toast.classList.add('is-visible');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => dom.toast.classList.remove('is-visible'), 2600);
+    toastTimer = setTimeout(() => dom.toast.classList.remove('is-visible'), duration);
+  }
+
+  const snapshotStatusRequest = window.cinemaDesktop?.getSnapshotStatus?.();
+  const snapshotStatusReady = snapshotStatusRequest
+    ? snapshotStatusRequest
+      .then((status) => {
+        window.cinemaSnapshotStatus = status || null;
+        return status;
+      })
+      .catch(() => null)
+    : Promise.resolve(null);
+
+  async function announceSnapshotStatus() {
+    const status = await snapshotStatusReady;
+    if (!status) return;
+    if (status.state === 'unavailable') {
+      console.error('CinemaSeat snapshot unavailable', status);
+      toast(`影院快照启动失败：${status.reason || '未知错误'}。AI 主播暂时看不到影院状态`, 8000);
+      return;
+    }
+    if (!status.fallback) return;
+    const cause = status.existingSourceId === 'cinema-seat'
+      ? '另一个 CinemaSeat 实例已占用'
+      : `端口 ${status.preferredPort} 被占用`;
+    if (status.discoveryError) {
+      console.warn('CinemaSeat snapshot discovery failed', status);
+      toast(`${cause}，快照已切到 ${status.port}，但 AI 无法自动发现；请检查发现文件配置`, 8000);
+      return;
+    }
+    console.warn('CinemaSeat snapshot used a fallback port', status);
+    toast(`${cause}，影院快照已自动切换到 ${status.port}`, 6500);
   }
 
   // ---- Moving: fly to a seat, or back up ----
@@ -217,7 +258,6 @@ async function start() {
   const raycaster = new THREE.Raycaster();
   const ndc = new THREE.Vector2();
   const hoverAt = { x: 0, y: 0 };
-  let hovered = null;
 
   function setHovered(index) {
     if (index !== null && rig.seat && SEATS[index] === rig.seat) index = null;
@@ -230,7 +270,7 @@ async function start() {
     dom.theater.classList.toggle('is-over-seat', free);
     dom.label.classList.toggle('is-visible', !!seat);
     if (seat) {
-      dom.labelText.textContent = free ? seatName(seat) : `${seatName(seat)} · 已选`;
+      dom.labelText.textContent = free ? seatName(seat) : `${seatName(seat)} · 已入座`;
       dom.label.classList.toggle('is-taken', !free);
     }
   }
@@ -243,11 +283,11 @@ async function start() {
 
   // ---- The map ----
 
-  const map = new SeatMap(dom.map, {
+  map = new SeatMap(dom.map, {
     onPreview: (seat) => {
       if (seat) {
         preview.show(seat);
-        dom.previewCaption.textContent = `${seatName(seat)}${isTaken(seat) ? ' · 已选' : ''}`;
+        dom.previewCaption.textContent = `${seatName(seat)}${isTaken(seat) ? ' · 已入座' : ''}`;
       } else {
         preview.hide();
       }
@@ -256,6 +296,50 @@ async function start() {
     },
     onPick: (seat) => go(seat),
   });
+
+  const onAudienceEvent = (event) => {
+    if (!event || typeof event !== 'object') return;
+    if (event.type === 'sync') {
+      audience.sync(event.viewers);
+      return;
+    }
+    if (event.type === 'enter') {
+      audience.enter(event.viewer);
+      return;
+    }
+    if (event.type === 'leave') {
+      audience.leave(event.viewer);
+      return;
+    }
+    if (event.type === 'danmaku' && event.message) {
+      if (event.message.platform === 'mock') {
+        audience.showEphemeral(event.message, event.message.content);
+      } else {
+        audience.speak(event.message, event.message.content);
+      }
+      return;
+    }
+    if (event.type === 'clear' && event.platform) audience.clear(event.platform);
+    if (event.type === 'clearAll') audience.clearAll();
+  };
+  const unsubscribeAudience = window.cinemaDesktop?.onAudienceEvent?.(onAudienceEvent);
+  window.addEventListener('pagehide', () => unsubscribeAudience?.(), { once: true });
+  const syncAudience = async () => {
+    try {
+      const audienceState = await window.cinemaDesktop?.syncAudience?.();
+      if (Array.isArray(audienceState?.viewers)) audience.sync(audienceState.viewers);
+    } catch {}
+  };
+  void syncAudience();
+  window.cinemaAudienceDebug = {
+    snapshot: () => audience.snapshot(),
+    labels: () => audience.labels(),
+    bubbles: () => audience.bubbles(),
+    speak: (viewer, content) => audience.speak(viewer, content),
+    showEphemeral: (viewer, content) => audience.showEphemeral(viewer, content),
+    enter: (viewer) => audience.enter(viewer),
+    leave: (viewer) => audience.leave(viewer),
+  };
 
   // ---- Pointer: drag to look, click or tap a seat ----
 
@@ -429,6 +513,30 @@ async function start() {
     };
   };
 
+  const publishAudienceSnapshot = () => {
+    const timeline = playbackTimeline();
+    const hasPlayback = Boolean(
+      bilibiliPlayer?.state?.attached || (!bilibiliPlayer && film.playing),
+    );
+    const title = String(
+      bilibiliPlayer?.currentSource?.title || dom.title.textContent || '',
+    ).trim();
+    const playback = hasPlayback && title
+      ? {
+        title,
+        progressSeconds: Math.max(0, Math.round(timeline.current - timeline.start)),
+        durationSeconds: timeline.duration > 0 ? Math.round(timeline.duration) : null,
+        playing: bilibiliPlayer
+          ? Boolean(externalState?.attached && !externalState.paused && !externalState.ended)
+          : Boolean(film.playing),
+      }
+      : null;
+    window.cinemaDesktop?.publishSnapshot?.({
+      playback,
+      audience: audience.snapshot(),
+    });
+  };
+
   let scrubbingProgress = false;
   const renderProgress = () => {
     const timeline = playbackTimeline();
@@ -478,11 +586,12 @@ async function start() {
     } catch {
       bilibiliLoggedIn = false;
     }
+    bilibiliPlayer?.setLoginState?.(bilibiliLoggedIn);
     syncQualityButton();
     return bilibiliLoggedIn;
   };
   const syncQualityButton = () => {
-    const qn = Number(externalState?.quality);
+    const qn = Number(externalState?.decodedQuality || externalState?.quality);
     const requested = Number(externalState?.qualityRequested);
     const pending = externalState?.qualityStatus === 'pending';
     const label = qualityLabels.get(qn) || '--';
@@ -549,6 +658,7 @@ async function start() {
         return;
       }
       toast(`登录成功，正在重新加载并切换至 ${qualityLabels.get(qn) || '所选清晰度'}`);
+      bilibiliPlayer?.setLoginState?.(true);
       if (bilibiliPlayer?.reloadAtQuality(qn)) return;
     }
     closeQualityMenu();
@@ -851,7 +961,7 @@ async function start() {
     setPlaying(playing);
     if (playing) {
       dimLights(true);
-    } else if (!state?.attached || state?.ended) {
+    } else {
       dimLights(false);
     }
   }
@@ -946,6 +1056,9 @@ async function start() {
 
   await initializeBilibiliPlayer();
   renderProgress();
+  publishAudienceSnapshot();
+  const audienceSnapshotTimer = setInterval(publishAudienceSnapshot, 1000);
+  window.addEventListener('pagehide', () => clearInterval(audienceSnapshotTimer), { once: true });
 
   // ---- Render loop ----
 
@@ -1012,6 +1125,7 @@ async function start() {
           delay: 0.3,
           ease: 'power1.inOut',
         });
+        void announceSnapshotStatus();
       });
     }
   });

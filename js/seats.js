@@ -1,10 +1,10 @@
 import * as THREE from 'three/webgpu';
 import {
   Fn, vec3, float, abs, dot, normalize, mix, positionWorld, normalWorld, cameraPosition, mx_noise_float,
-  instancedDynamicBufferAttribute, instancedBufferAttribute, attribute,
+  instancedDynamicBufferAttribute, attribute,
 } from 'three/tsl';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { SEATS, BLOCKS, SEAT_S, SEAT_PITCH, ROWS, HINGE, rowFloor, arcRadius, arcPoint, isTaken } from './layout.js';
+import { SEATS, BLOCKS, SEAT_S, SEAT_PITCH, ROWS, HINGE, rowFloor, arcRadius, arcPoint } from './layout.js';
 import { lit, lightAt, AMBER } from './light.js';
 
 // A cinema seat, built around the hinge line of its cushion (y up, facing -z).
@@ -75,8 +75,8 @@ export class Seats {
     const count = SEATS.length;
     this.group = new THREE.Group();
     this.matrices = SEATS.map((seat) => seatMatrix(seat.position, seat.angle));
-    // Empty seats are folded up; someone is sitting in the taken ones.
-    this.fold = Float32Array.from(SEATS, (seat) => (isTaken(seat) ? 0 : FOLDED));
+    // Everyone starts empty. Live-platform arrivals fold their randomly assigned seats down.
+    this.fold = new Float32Array(count).fill(FOLDED);
 
     // Hover glow per seat, shared by the backs and the cushions.
     this.hover = new Float32Array(count);
@@ -85,17 +85,13 @@ export class Seats {
     this.hoverAttribute.setUsage(THREE.DynamicDrawUsage);
     const hover = instancedDynamicBufferAttribute(this.hoverAttribute);
 
-    // Taken seats are darker.
-    this.taken = new Float32Array(count);
-    SEATS.forEach((seat) => (this.taken[seat.index] = isTaken(seat) ? 1 : 0));
-    const taken = instancedBufferAttribute(new THREE.InstancedBufferAttribute(this.taken, 1));
-
     const fabric = new THREE.MeshBasicNodeMaterial();
     fabric.colorNode = Fn(() => {
       const p = positionWorld;
       const n = normalWorld;
       const weave = mx_noise_float(p.mul(60)).mul(0.12).add(1);
-      const base = mix(vec3(0.2, 0.022, 0.03), vec3(0.055, 0.03, 0.032), taken);
+      // Occupancy changes the cushion position and the person, never the seat colour.
+      const base = vec3(0.2, 0.022, 0.03);
       const albedo = mix(base, vec3(0.36, 0.12, 0.05), hover.mul(0.6)).mul(weave).mul(attribute('ao', 'float'));
       const rim = float(1).sub(abs(dot(n, normalize(cameraPosition.sub(p)))));
       const glow = AMBER.mul(hover).mul(rim.mul(rim).mul(0.8).add(0.05));

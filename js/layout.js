@@ -119,30 +119,7 @@ export const OVERVIEW_TARGET = new Vector3(0, 2.4, 9);
 
 // The best view: about two thirds back, in the middle (rows 6 to 8, seats 8 to 15).
 export const isBest = (seat) => seat.row >= 5 && seat.row <= 7 && seat.number >= 8 && seat.number <= 15;
-// Seats someone else has already booked: small groups, a few more of them in the best rows.
-// Seeded, so it's the same every time.
+// Live-platform viewers own these seats for the current session. It starts empty:
+// the room has no scripted NPC audience.
 export const TAKEN = new Set();
-{
-  let state = 20221215;
-  const random = () => {
-    state = (state + 0x6d2b79f5) | 0;
-    let t = Math.imul(state ^ (state >>> 15), 1 | state);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-  for (let row = 0; row < ROWS; row++) {
-    let number = 1 + Math.floor(random() * 3);
-    while (number <= SEATS_PER_ROW) {
-      const seat = seatAt(row, number);
-      const busy = isBest(seat) ? 0.42 : 0.24;
-      if (random() < busy) {
-        const group = 1 + Math.floor(random() * 3);
-        for (let k = 0; k < group && number + k <= SEATS_PER_ROW; k++) TAKEN.add(seatAt(row, number + k).index);
-        number += group + 1 + Math.floor(random() * 3);
-      } else {
-        number += 1 + Math.floor(random() * 2);
-      }
-    }
-  }
-}
 export const isTaken = (seat) => TAKEN.has(seat.index);

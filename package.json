@@ -10,6 +10,7 @@
     "start": "electron . --create-desktop-shortcut",
     "dev": "electron .",
     "shortcut": "electron . --create-desktop-shortcut",
+    "test": "node --test test/*.test.mjs",
     "smoke": "electron . --smoke-test"
   },
   "devDependencies": {

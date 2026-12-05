@@ -97,7 +97,8 @@ export class BilibiliPlayer {
     this.lastListenerPose = null;
     this.sources = [];
     this.sourceIndex = 0;
-    this.preferredQuality = 0;
+    this.preferredQuality = 80;
+    this.bilibiliLoggedIn = false;
     this.qualityAutoRetryKey = '';
     this.autoplay = false;
     this.persistenceEnabled = !globalThis.cinemaDesktop?.isSmokeTest
@@ -121,6 +122,8 @@ export class BilibiliPlayer {
       muted: false,
       volume: 1,
       quality: null,
+      decodedQuality: null,
+      qualityTarget: 80,
       readyState: 0,
     });
     window.addEventListener('pagehide', () => this.flushPlaybackState());
@@ -135,6 +138,13 @@ export class BilibiliPlayer {
   }
 
   async init() {
+    try {
+      this.bilibiliLoggedIn = Boolean(
+        await globalThis.cinemaDesktop?.getBilibiliLoginStatus?.(),
+      );
+    } catch {
+      this.bilibiliLoggedIn = false;
+    }
     const config = await loadVideoConfig(this.configUrl);
     this.rawConfig = config.raw;
     this.sources = config.sources;
@@ -162,8 +172,14 @@ export class BilibiliPlayer {
     this.restoredPlayback = restoredIndex >= 0
       ? { ...restored, positionSeconds: restoredPosition }
       : null;
+    const restoredQuality = Number(restored?.quality);
+    if ([16, 32, 64, 80].includes(restoredQuality)) {
+      this.preferredQuality = restoredQuality;
+    }
     this.createWebview();
-    this.loadCurrentSource({ autoplay: false, startSeconds: restoredPosition });
+    if (restoredIndex >= 0) {
+      this.loadCurrentSource({ autoplay: false, startSeconds: restoredPosition });
+    }
     return this;
   }
 
@@ -255,7 +271,6 @@ export class BilibiliPlayer {
       this.readyLatencyMs = this.loadStartedAt > 0
         ? Math.round(performance.now() - this.loadStartedAt)
         : null;
-      this.publishState(payload);
       requestAnimationFrame(() => requestAnimationFrame(() => {
         if (this.webview) {
           this.webview.style.opacity = '1';
@@ -263,18 +278,21 @@ export class BilibiliPlayer {
         }
       }));
       const preferred = Number(this.preferredQuality);
-      const current = Number(payload.quality);
-      const retryKey = `${this.sourceIndex}:${this.currentSource?.bvid || ''}:${this.currentSource?.page || 1}:${preferred}`;
-      if ([16, 32, 64, 80].includes(preferred)
-        && current !== preferred
-        && this.qualityAutoRetryKey !== retryKey) {
-        this.qualityAutoRetryKey = retryKey;
-        void this.setQuality(preferred);
-      }
+      this.publishState({
+        ...payload,
+        quality: Number(payload.decodedQuality) || payload.quality,
+        qualityTarget: [16, 32, 64, 80].includes(preferred) ? preferred : this.preferredQuality,
+        decodedQuality: Number(payload.decodedQuality) || null,
+      });
       return;
     }
     if (payload.type === 'state') {
-      this.publishState(payload);
+      this.publishState({
+        ...payload,
+        quality: Number(payload.decodedQuality) || payload.quality,
+        qualityTarget: this.preferredQuality,
+        decodedQuality: Number(payload.decodedQuality) || null,
+      });
       return;
     }
     if (payload.type === 'spatial-audio') {
@@ -309,6 +327,14 @@ export class BilibiliPlayer {
           ? payload.options.map((option) => ({ ...option }))
           : [],
       }, true);
+      return;
+    }
+    if (payload.type === 'quality-command-result') {
+      this.lastQualityCommandResult = {
+        qn: Number(payload.qn),
+        started: Boolean(payload.started),
+        error: String(payload.error || ''),
+      };
       return;
     }
     if (payload.type === 'edge') {
@@ -385,8 +411,15 @@ export class BilibiliPlayer {
       startSeconds: this.resumeSeconds ?? source.startSeconds,
       endSeconds: source.endSeconds,
       playbackId: this.sourceIndex + 1,
-      preferredQuality: 0,
+      preferredQuality: this.preferredQuality,
+      requestQuality: this.bilibiliLoggedIn || this.preferredQuality <= 32,
     });
+  }
+
+  setLoginState(loggedIn) {
+    this.bilibiliLoggedIn = Boolean(loggedIn);
+    this.configureGuest();
+    return this.bilibiliLoggedIn;
   }
 
   reloadAtQuality(qn) {
@@ -451,6 +484,10 @@ export class BilibiliPlayer {
   }
 
   play() {
+    if (!this.frameReady && !this.state.attached) {
+      this.loadCurrentSource({ autoplay: true });
+      return;
+    }
     this.send({ type: 'play' });
   }
 
@@ -512,6 +549,73 @@ export class BilibiliPlayer {
       return { ok: false, requested: target, error: '不支持的清晰度' };
     }
     this.preferredQuality = target;
+    const decodedQuality = () => {
+      const decoded = Number(this.state.decodedQuality);
+      if ([16, 32, 64, 80].includes(decoded)) return decoded;
+      const width = Number(this.state.width) || 0;
+      const height = Number(this.state.height) || 0;
+      if (width >= 1920 || height >= 1080) return 80;
+      if (width >= 1280 || height >= 720) return 64;
+      if (width >= 854 || height >= 480) return 32;
+      if (width >= 640 || height >= 360) return 16;
+      return null;
+    };
+    const confirm = (width = this.state.width, height = this.state.height) => {
+      this.publishState({
+        ...this.state,
+        quality: target,
+        decodedQuality: target,
+        width: Number(width) || this.state.width || 0,
+        height: Number(height) || this.state.height || 0,
+        qualityStatus: 'confirmed',
+        qualityRequested: target,
+        qualityError: null,
+      }, true);
+      this.refreshQualityOptions();
+      return { ok: true, requested: target, quality: target, final: { ...this.state } };
+    };
+    const currentDecoded = decodedQuality();
+    if (currentDecoded === target) return confirm();
+
+    this.publishState({
+      ...this.state,
+      qualityStatus: 'pending',
+      qualityRequested: target,
+      qualityError: null,
+    }, true);
+    this.lastQualityCommandResult = null;
+    const commandSent = this.send({ type: 'quality', qn: target });
+    if (commandSent) {
+      let commandRejected = false;
+      const wait = (milliseconds) => new Promise((resolveWait) => {
+        setTimeout(resolveWait, milliseconds);
+      });
+      const startedAt = performance.now();
+      const deadline = startedAt + 8000;
+      while (performance.now() < deadline) {
+        await wait(250);
+        if (decodedQuality() === target) return confirm();
+        const command = this.lastQualityCommandResult;
+        if (command?.qn === target && !command.started && performance.now() > startedAt + 1_500) {
+          commandRejected = true;
+          break;
+        }
+      }
+      if (!commandRejected) {
+        const actual = decodedQuality();
+        const label = { 16: '360P', 32: '480P', 64: '720P', 80: '1080P' }[target];
+        const error = `播放器已接受 ${label} 选择，但实际解码分辨率仍为 ${actual || '未知'}`;
+        this.publishState({
+          ...this.state,
+          quality: actual || this.state.quality,
+          qualityStatus: 'failed',
+          qualityRequested: target,
+          qualityError: error,
+        }, true);
+        return { ok: false, requested: target, quality: actual, error };
+      }
+    }
+
     const bridge = globalThis.cinemaDesktop;
     if (bridge?.setBilibiliQuality) {
       this.publishState({
@@ -525,7 +629,7 @@ export class BilibiliPlayer {
         if (result?.superseded) return result;
         const final = result?.final || {};
         const finalQuality = Number(
-          final.activeQn ?? final.reportedQuality ?? final.quality
+          final.dimensionQuality ?? final.activeQn ?? final.reportedQuality ?? final.quality
             ?? result?.quality ?? this.state.quality,
         );
         const actualQuality = [16, 32, 64, 80].includes(finalQuality)
@@ -586,6 +690,7 @@ export class BilibiliPlayer {
       ),
       durationSeconds: Number.isFinite(Number(this.state.duration))
         ? Math.floor(Number(this.state.duration)) : null,
+      quality: this.preferredQuality,
       updatedAtMs: Date.now(),
     };
   }
@@ -598,6 +703,7 @@ export class BilibiliPlayer {
       snapshot.bvid,
       snapshot.page,
       snapshot.positionSeconds,
+      snapshot.quality,
     ].join(':');
     const now = Date.now();
     if (!force && signature === this.lastSaveSignature) return false;
@@ -617,9 +723,14 @@ export class BilibiliPlayer {
 
   select(index) {
     const next = Number(index);
-    if (!Number.isInteger(next) || next < 0 || next >= this.sources.length || next === this.sourceIndex) {
+    if (!Number.isInteger(next) || next < 0 || next >= this.sources.length) {
       return false;
     }
+    if (next === this.sourceIndex && !this.frameReady && !this.state.attached) {
+      this.loadCurrentSource({ autoplay: true });
+      return true;
+    }
+    if (next === this.sourceIndex) return false;
     this.sourceIndex = next;
     this.loadCurrentSource({ autoplay: true });
     return true;

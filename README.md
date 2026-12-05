@@ -11,7 +11,7 @@ A new take on the 2016 [Cinema Seat Preview Experiment](https://github.com/codro
 - A cinema at real proportions: a curved widescreen 12 m wide, 12 stadium rows, the first one about as far from the screen as the screen is wide.
 - The film lights the room: each frame is split into 8x3 patches that light every surface like small area lights.
 - Fly to any seat by clicking it in the room or on the seat map. Hovering a seat on the map shows the live view from it.
-- Some seats are already taken; the best viewing area is marked.
+- The best viewing area is marked; seats are filled by real Douyin/Bilibili viewers when the AI anchor console is running.
 - Sound from the screen, placed in 3D, so you hear it from where you sit.
 - A 4D track cued to the film, with a switch to turn it off.
 - An audience in the taken seats, lit by the film. Nobody's head reaches a sightline to the screen, from any seat.
@@ -56,15 +56,57 @@ External screen lighting is always active: the guest WebView is sampled at up to
 the same wall/seat light patches react to the current picture. The 4D button continues to
 control only fog, rain, flashes, seat motion and other 4D effects.
 
+## AI anchor bridge
+
+CinemaSeat stays optional and independent from the AI backend. It prefers the read-only
+snapshot at `http://127.0.0.1:5195/api/cinema/snapshot`; the AI backend pulls it on demand
+and injects the current film, progress and cinema audience as optional live context. Set
+`CINEMA_SEAT_SNAPSHOT_PORT` to override the preferred port.
+
+If the preferred port is already in use, CinemaSeat starts the snapshot on a random free
+port, writes `%TEMP%\cinema-seat\snapshot.json`, and shows a visible startup notice with the
+new port. The AI backend reads that discovery file and follows the fallback port. Set
+`CINEMA_SEAT_DISCOVERY_FILE` to override the announcement path.
+
+The Electron main process also connects to `ws://127.0.0.1:8088/ws/console?client=cinema-seat`.
+`VIEWER_ENTERED` assigns a random free seat, while `VIEWER_LEFT`, platform disconnect/live-off
+events and periodic roster reconciliation remove the viewer. Names are rendered above the
+avatar as `[抖]昵称` for Douyin and `[B]昵称` for Bilibili. Occupied seats restore the grey
+state in the SVG seat map; the 3D seat fabric itself does not change colour.
+
+The backend keeps a 10-minute activity lease per viewer. Chat, gifts, likes and other valid
+live events renew the lease; inactivity removes the viewer and frees the seat. If that viewer
+appears again later, CinemaSeat reconciles immediately and assigns a new random free seat.
+
+`LIVECHAT_RECEIVED` is also rendered as a short speech bubble above the matching seated
+viewer for about five seconds. Bubbles are capped below the bottom of the cinema screen.
+Audience allocation is tiered: middle-front central seats are used first, then middle-front
+sides, then rear-central seats; the final rows' side seats remain empty until everything else
+is occupied.
+
+When no real platform is live, mock console messages can be used to test the effect. A mock
+viewer is transient: CinemaSeat creates `[模拟]用户名`, shows the bubble, and removes both the
+person and seat after the bubble disappears. Mock viewers are not added to the 10-minute
+audience roster or the AI snapshot.
+
+Start the AI backend first for live seats, then run CinemaSeat. If the backend is stopped,
+CinemaSeat continues to play normally with an empty auditorium and reconnects in the
+background. The bridge can be overridden with `CINEMA_SEAT_BACKEND_WS_URL`.
+
 Bilibili audio is routed through the guest preload into the same cinema-style graph as the
 local demo: split stereo speakers behind the screen, HRTF panners, and a short convolution
 reverb. The guest receives the cinema camera position and orientation through IPC, so the
 listener follows seat flights and view changes. Headphones show the spatial effect best.
-The quality control reports the player's real QN/resolution. Logged-out sessions show the
-actual low quality and mark restricted higher qualities with a login badge.
+The quality control reports the actual decoded resolution, not only Bilibili's selected QN.
+The preferred quality defaults to 1080P and is persisted with playback state; after a logged-in
+video becomes ready, the guest bridge waits for the quality menu and applies the preference.
+A switch is confirmed only after `<video>.videoWidth/videoHeight` reach the requested tier.
+Logged-out sessions show the actual low quality and mark restricted higher qualities with a
+login badge.
 When a video reaches its configured end, playback automatically advances to the next entry.
 On launch the app restores the last video and position in a paused state; it never starts
-playing until the play button is pressed.
+playing until the play button is pressed. With no saved playback state, the screen stays
+black and the default catalog entry is not loaded until the user presses play or selects it.
 
 For a browser-only preview of the original demo, serve the directory with a static server
 that supports range requests, for example `npx serve .`.

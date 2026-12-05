@@ -6,7 +6,8 @@ Notes for coding agents working on this repo. Read [README.md](README.md) first 
 
 - `npm install`, then `npm start` creates or updates the desktop `Cinema Seat.lnk`
   with `assets/app-icon.ico` and launches the Electron host. `npm run dev` skips the
-  shortcut update. `npm run smoke` verifies the B站 WebView attaches, plays, pauses,
+  shortcut update. `npm test` covers the snapshot/roster bridge without launching Electron.
+  `npm run smoke` verifies the B站 WebView attaches, plays, pauses,
   mutes and seeks, and writes
   `%TEMP%/cinema-seat-smoke.png`.
 - The renderer is still plain HTML, CSS and ES modules. `main.mjs` serves it over a local
@@ -18,7 +19,8 @@ Notes for coding agents working on this repo. Read [README.md](README.md) first 
   `js/player.js`; current playback is preserved when its BVID/page still exists. The guest
   `edge` event automatically advances through the flattened playlist.
 - Playback state is persisted in `playback-state.json` under the app user-data directory.
-  Startup restores the last BVID/page and position with autoplay disabled.
+  Startup restores the last BVID/page and position with autoplay disabled. If no state exists,
+  no default video is loaded until the user presses play or selects an entry.
 
 ## Map
 
@@ -36,11 +38,15 @@ Notes for coding agents working on this repo. Read [README.md](README.md) first 
 | `js/cues.js`         | The 4D track: spans and events in seconds of `assets/charge.mp4`. |
 | `js/audio.js`        | The film's sound from two speakers at the screen, placed in 3D, plus a small room echo. |
 | `js/gyro.js`         | Tilt to look around on phones. |
-| `js/audience.js`     | People in the taken seats (decoration). Heads stay at most 1.2 m above their floor, so they never cross a sightline to the screen; don't raise that. |
+| `js/audience.js`     | Real platform viewers in randomly assigned seats, with head-top `[抖]/[B]` username labels. Heads stay at most 1.2 m above their floor; don't raise the head. |
+| `js/audience-directory.js` | Pure viewer identity/prefix, tiered seat priority and random-free-seat helpers used by the live audience roster. |
 | `js/app.js`          | Start-up and the battery preloader's steps, render loop, pointer handling, fixed player dock and progress UI. |
 | `js/player.js` | Config loading, B站 WebView surface and the HUD-facing playback API. |
 | `preload.cjs` | Sandboxed B站 guest preload: hides player UI, controls the real `<video>` and runs the HRTF cinema-audio graph. |
 | `main.mjs` | Electron window, B站 session policy and range-capable local static server. |
+| `electron/cinema-snapshot-server.mjs` | Read-only `127.0.0.1:5195` snapshot API for the AI backend. |
+| `electron/cinema-snapshot-runtime.mjs` | Prefers 5195, falls back to an ephemeral port, writes the shared discovery file, and reports startup status to the UI. |
+| `electron/cinema-live-client.mjs` | Reconnecting local backend WebSocket plus audience-roster reconciliation. |
 | `css/base.css`       | All styles: frame, seat panel, dock, controls line, small-screen sheet. |
 | `videos.json` | Enabled B站 video catalog and default selection. |
 | `assets/`            | `charge.mp4` (our 55s cut of Charge, 1280x536) and `charge-poster.jpg`. |
@@ -59,21 +65,43 @@ Notes for coding agents working on this repo. Read [README.md](README.md) first 
   to 15 FPS and sends 64x27 thumbnails to the renderer. `Film.sample()` turns them into the
   same 8x3 light patches used by `charge.mp4`. This is independent of the 4D button, which
   continues to control only the original effects layer.
+- CinemaSeat prefers `5195` for film/audience state and falls back to an ephemeral port when
+  it is occupied. The actual URL is written to `%TEMP%\cinema-seat\snapshot.json` for the AI
+  backend, and a startup toast reports the fallback or failure. The reverse bridge is a local
+  WebSocket from Electron main to `/ws/console`; the renderer only consumes normalized
+  enter/leave/sync events through `renderer-preload.cjs`.
+- Backend viewer presence uses a 10-minute activity lease renewed by chat, gifts, likes and
+  other live events. CinemaSeat syncs immediately when those events arrive, so an expired
+  viewer who becomes active again gets a new random seat while capacity is available.
+- `LIVECHAT_RECEIVED` creates a five-second CanvasTexture speech bubble above the matching
+  person. Bubble top stays below `SCREEN.bottom`; chat content is bounded and rendered in at
+  most three lines.
+- `mock` chat creates a transient `[模拟]` person instead of a roster viewer. The person and
+  seat are removed when the bubble expires and never enter the AI audience snapshot.
+- Seat allocation is tiered rather than globally random: middle-front central seats first,
+  middle-front sides second, then rear-center, with the final rows' side seats last.
+- The auditorium has no scripted NPC occupants. Every person corresponds to a current
+  Douyin/Bilibili viewer, receives a random free seat and keeps it until leave/platform
+  reset. `TAKEN` is runtime-only. Occupied seats keep the same fabric colour; only the
+  cushion folds down and the head-top `[抖]/[B]` username label appears. The SVG seat map
+  returns to the original grey `is-taken` state; only the 3D fabric colour stays unchanged.
 - `app.js` sends the current cinema camera position/forward/up vectors to `js/player.js` at
   up to 20 Hz. `preload.cjs` applies them to the WebAudio listener while the two screen
   speakers use HRTF, inverse-distance panning and the original room convolution.
 - Quality labels are derived from the real video resolution/QN, never a hard-coded default.
-  `preload.cjs` only reports quality options and the current QN. `main.mjs` applies the
-  anchor-tv-compatible `player.requestQuality`/menu path and `js/player.js` owns pending,
-  confirmed and failed state. Restricted options open the shared B站 login window; after
-  login the guest reloads in place, resumes the saved position, and retries the target QN.
+  `preload.cjs` follows Anchor TV's proven flow: after video ready it waits for the quality
+  menu, clicks the preferred tier directly, and reports both QN and decoded dimensions.
+  `main.mjs` remains the fallback `player.requestQuality`/menu path. `js/player.js` persists
+  the preferred quality (1080P by default) and only marks a switch confirmed when
+  `videoWidth/videoHeight` reach that tier. Restricted options open the shared B站 login
+  window; after login the guest reloads in place, resumes the saved position, and retries.
 - The fixed `.player-shell` groups the seek bar and dock. Escape toggles its `is-hidden`
   state; there are no other global shortcuts. Quality and volume controls use local
   popovers and are wired through `window.cinemaPlayer`. Previous/next and the right-aligned
   playlist operate on the flattened `videos.json` source list through `BilibiliPlayer.select`.
-- Seat rows use numeric labels 1–12. Within a row, numbering increases left-to-right from
-  the audience looking at the screen. Space keydown/keyup inside the player shell must not
-  activate a focused button.
+- Seat rows use numeric labels 1–12 and display as `1排1座` with no separator inside the
+  seat identifier. Within a row, numbering increases left-to-right from the audience looking
+  at the screen. Space keydown/keyup inside the player shell must not activate a focused button.
 - `main.mjs` owns Electron keyboard handling so shortcuts also work while the B站 WebView
   has focus: `Ctrl+H`, arrows for seek/volume. Player buttons and range controls intentionally
   suppress focus outlines. The production window maximizes before it is shown.

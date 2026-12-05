@@ -15,7 +15,8 @@ let config = {
   startSeconds: 0,
   endSeconds: null,
   playbackId: 0,
-  preferredQuality: 0,
+  preferredQuality: 80,
+  requestQuality: false,
 };
 let video = null;
 let attachedToken = 0;
@@ -25,6 +26,8 @@ let lastStateAt = 0;
 let startApplied = false;
 let advanced = false;
 let qualityOptionsState = [];
+let qualityRequested = false;
+let qualityTimer = 0;
 let danmakuDisabled = false;
 let pausedByUser = false;
 let manualSeeked = false;
@@ -296,6 +299,47 @@ function qualityFromResolution() {
   return null;
 }
 
+function findQualityItem(qn) {
+  const root = document.querySelector('.bpx-player-ctrl-quality');
+  if (!root) return null;
+  return root.querySelector(`.bpx-player-ctrl-quality-menu-item[data-value="${Number(qn)}"]`);
+}
+
+function requestQuality(qn) {
+  if (!document.querySelector('.bpx-player-ctrl-quality')) return false;
+  if (currentQuality() === Number(qn) && qualityFromResolution() === Number(qn)) {
+    send('quality-requested', { qn: Number(qn) });
+    return true;
+  }
+  const item = findQualityItem(qn);
+  if (!item) return false;
+  if (item.getAttribute('aria-disabled') === 'true'
+    || item.classList.contains('bpx-state-disabled')
+    || item.disabled) return false;
+  const result = document.querySelector('.bpx-player-ctrl-quality-result');
+  try {
+    result?.click();
+    item.click();
+    send('quality-requested', { qn: Number(qn) });
+    return true;
+  } catch (error) {
+    send('quality-error', { qn: Number(qn), message: error?.message || String(error) });
+    return false;
+  }
+}
+
+function scheduleQuality(attempt = 0) {
+  clearTimeout(qualityTimer);
+  if (!config.requestQuality || qualityRequested) return;
+  const qn = Number(config.preferredQuality);
+  if (!Number.isFinite(qn) || qn < 0) return;
+  qualityTimer = window.setTimeout(() => {
+    if (qualityRequested) return;
+    qualityRequested = requestQuality(qn);
+    if (!qualityRequested && attempt < 20) scheduleQuality(attempt + 1);
+  }, attempt === 0 ? 900 : 500);
+}
+
 function currentQuality() {
   const active = document.querySelector(
     '.bpx-player-ctrl-quality-menu-item.bpx-state-active, '
@@ -368,6 +412,7 @@ function currentState(extra = {}) {
     muted: playbackMuted || playbackVolume === 0,
     volume: playbackVolume,
     quality: resolvedQuality,
+    decodedQuality: qualityFromResolution(),
     width: Number(video.videoWidth) || 0,
     height: Number(video.videoHeight) || 0,
     qualityOptions: qualityOptionsState.map((option) => ({ ...option })),
@@ -492,6 +537,8 @@ function attachVideo(next) {
   pausedByUser = !config.autoplay;
   danmakuDisabled = false;
   videoReadyAnnounced = false;
+  qualityRequested = false;
+  clearTimeout(qualityTimer);
   clearTimeout(videoReadyTimer);
   const events = [
     'loadedmetadata', 'durationchange', 'timeupdate', 'seeking', 'seeked',
@@ -506,6 +553,7 @@ function attachVideo(next) {
         disableDanmaku();
         applyPlaybackIntent();
         scheduleVideoReady();
+        scheduleQuality();
         window.setTimeout(() => void refreshQualityOptions(), 900);
       } else if (name === 'play' && pausedByUser) {
         try {
@@ -523,6 +571,7 @@ function attachVideo(next) {
   }
   emitState(true);
   send('video-attached', currentState());
+  scheduleQuality();
   if (next.readyState >= 1) scheduleVideoReady();
 }
 
@@ -561,13 +610,16 @@ ipcRenderer.on(COMMAND_CHANNEL, (_event, command) => {
       playbackId: Number.isFinite(Number(command.playbackId)) ? Number(command.playbackId) : 0,
       preferredQuality: Number.isFinite(Number(command.preferredQuality))
         ? Number(command.preferredQuality) : 80,
+      requestQuality: command.requestQuality !== false,
     };
     pausedByUser = !config.autoplay;
     if (!manualSeeked) startApplied = false;
     advanced = false;
+    qualityRequested = false;
     if (video) {
       applyStart();
       applyPlaybackIntent();
+      scheduleQuality();
     }
     emitState(true);
     return;
@@ -619,6 +671,16 @@ ipcRenderer.on(COMMAND_CHANNEL, (_event, command) => {
       video.currentTime = target;
     } catch {}
     emitState(true);
+    return;
+  }
+  if (command.type === 'quality') {
+    const qn = Number(command.qn);
+    qualityRequested = requestQuality(qn);
+    send('quality-command-result', {
+      qn,
+      started: qualityRequested,
+      error: qualityRequested ? '' : '清晰度菜单尚未就绪或当前档位不可用',
+    });
     return;
   }
   if (command.type === 'refresh-quality') void refreshQualityOptions();

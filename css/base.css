@@ -387,7 +387,7 @@ input[type='range']:focus-visible {
   outline: none;
 }
 
-.map__seat:hover,
+.map__seat:not(.is-taken):hover,
 .map__seat.is-hovered,
 .map__seat:focus-visible {
   fill: rgba(246, 168, 76, 0.75);
@@ -439,6 +439,7 @@ input[type='range']:focus-visible {
 
 .legend__item--taken::before {
   background: rgba(243, 237, 230, 0.07);
+  outline: 1px solid rgba(243, 237, 230, 0.24);
 }
 
 .legend__item--best::before {

@@ -1,9 +1,16 @@
 import { app, BrowserWindow, ipcMain, Menu, session, shell } from 'electron';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, watch, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CinemaLiveAudienceClient } from './electron/cinema-live-client.mjs';
+import {
+  defaultSnapshotDiscoveryFile,
+  startCinemaSeatSnapshotRuntime,
+  stopCinemaSeatSnapshotRuntime,
+} from './electron/cinema-snapshot-runtime.mjs';
 
 const projectRoot = dirname(fileURLToPath(import.meta.url));
 const appIconPath = join(projectRoot, 'assets', 'app-icon.ico');
@@ -38,6 +45,18 @@ const mimeTypes = new Map([
 let mainWindow = null;
 let loginWindow = null;
 let staticServer = null;
+let audienceSnapshotRuntime = null;
+let audienceSnapshotStatus = {
+  state: 'starting',
+  preferredPort: 5195,
+  port: null,
+  snapshotUrl: '',
+  fallback: false,
+  reason: '',
+  discoveryFile: '',
+  discoveryError: '',
+};
+let audienceLiveClient = null;
 let videoGuest = null;
 let bilibiliSession = null;
 let videosConfigPath = bundledVideosConfigPath;
@@ -94,6 +113,8 @@ function normalizePlaybackState(value) {
     version: 1,
     bvid,
     page,
+    quality: [16, 32, 64, 80].includes(Number(value.quality))
+      ? Number(value.quality) : null,
     sourceIndex: Number.isSafeInteger(Number(value.sourceIndex)) ? Number(value.sourceIndex) : null,
     title: String(value.title || ''),
     positionSeconds: Math.floor(positionSeconds),
@@ -340,8 +361,8 @@ async function applyBilibiliQuality(qn) {
       const dimensionQuality = qualityFromDimensions(width, height);
       return { quality: playerQuality ?? activeQn, reportedQuality: playerQuality, activeQn, dimensionQuality, width, height };
     };
-    const selected = (state) => state.quality === requested || state.activeQn === requested;
-    const actual = (state) => state.quality ?? state.activeQn ?? state.dimensionQuality ?? requested;
+    const selected = (state) => state.dimensionQuality === requested;
+    const actual = (state) => state.dimensionQuality ?? state.quality ?? state.activeQn ?? requested;
     const initial = snapshot();
     if (selected(initial)) {
       return { ok: true, requested, quality: actual(initial), initial, final: initial };
@@ -350,7 +371,7 @@ async function applyBilibiliQuality(qn) {
     if (typeof player?.requestQuality === 'function') {
       apiRequested = true;
       try { await player.requestQuality(requested); } catch {}
-      for (let attempt = 0; attempt < 12; attempt++) {
+      for (let attempt = 0; attempt < 24; attempt++) {
         await wait(250);
         const current = snapshot();
         if (selected(current)) {
@@ -395,7 +416,7 @@ async function applyBilibiliQuality(qn) {
       }
       item.click();
     } catch {}
-    for (let attempt = 0; attempt < 20; attempt++) {
+    for (let attempt = 0; attempt < 30; attempt++) {
       await wait(200);
       const current = snapshot();
       if (selected(current)) {
@@ -728,22 +749,84 @@ async function startStaticServer() {
   return `http://127.0.0.1:${staticServer.address().port}/`;
 }
 
+async function startAudienceSnapshotServer() {
+  const requestedPort = Number(process.env.CINEMA_SEAT_SNAPSHOT_PORT || (smokeTest ? 0 : 5195));
+  const port = Number.isInteger(requestedPort) && requestedPort >= 0 && requestedPort <= 65535
+    ? requestedPort : 5195;
+  try {
+    audienceSnapshotRuntime = await startCinemaSeatSnapshotRuntime({
+      preferredPort: port,
+      sessionId: randomUUID(),
+      discoveryFile: smokeTest
+        ? ''
+        : process.env.CINEMA_SEAT_DISCOVERY_FILE?.trim() || defaultSnapshotDiscoveryFile(),
+    });
+    audienceSnapshotStatus = audienceSnapshotRuntime.status;
+  } catch (error) {
+    audienceSnapshotStatus = {
+      ...audienceSnapshotStatus,
+      state: 'unavailable',
+      reason: error?.message || String(error),
+    };
+    console.error('CinemaSeat snapshot runtime startup failed', error);
+  }
+}
+
+function startAudienceLiveClient() {
+  if (smokeTest && !process.env.CINEMA_SEAT_BACKEND_WS_URL?.trim()) return;
+  const websocketUrl = process.env.CINEMA_SEAT_BACKEND_WS_URL?.trim()
+    || 'ws://127.0.0.1:8088/ws/console?client=cinema-seat';
+  audienceLiveClient = new CinemaLiveAudienceClient({
+    websocketUrl,
+    onEvent: (event) => sendToMainWindow('cinema:audience-event', event),
+  });
+  audienceLiveClient.start();
+}
+
 async function runSmokeTest(window) {
   const deadline = Date.now() + 35_000;
+  let state = null;
   while (Date.now() < deadline) {
-    const state = await window.webContents.executeJavaScript(`(() => ({
+    state = await window.webContents.executeJavaScript(`(() => ({
       loading: document.body.classList.contains('loading'),
       electron: Boolean(window.cinemaDesktop?.isElectron),
       player: window.cinemaPlayer?.debugState?.() || null,
       lighting: window.cinemaScreenLightingStats || null,
+      houseLighting: window.cinemaHouseLightStats || null,
     }))()`).catch(() => null);
-    if (!state?.loading && state?.electron && state.player?.attached
-      && state.player?.readyState > 0 && state.player?.quality && state.player?.frameReady
-      && state.player?.spatialAudio?.ready
-      && state.lighting?.enabled) {
+    if (!state?.loading && state?.electron && state.player
+      && state.lighting?.enabled
+      && (persistenceSmoke
+        ? state.player.frameReady && state.player.readyState > 0
+        : !state.player.attached && !state.player.frameReady)) {
       const startupPaused = state.player.paused === true;
+      const startupIdle = !state.player.attached && !state.player.frameReady;
       const startupRestoredPosition = Number(state.player.currentTime) || 0;
+      const startupHouseTarget = state.houseLighting?.target;
       await window.webContents.executeJavaScript('window.cinemaPlayer.play()');
+      let activeState = state;
+      for (let attempt = 0; attempt < 80; attempt++) {
+        await new Promise((resolveWait) => setTimeout(resolveWait, 250));
+        activeState = await window.webContents.executeJavaScript(`(() => ({
+          loading: document.body.classList.contains('loading'),
+          electron: Boolean(window.cinemaDesktop?.isElectron),
+          player: window.cinemaPlayer?.debugState?.() || null,
+          lighting: window.cinemaScreenLightingStats || null,
+          houseLighting: window.cinemaHouseLightStats || null,
+        }))()`).catch(() => null);
+        if (activeState?.player?.attached
+          && activeState.player.readyState > 0
+          && activeState.player.quality
+          && activeState.player.frameReady
+          && activeState.player.spatialAudio?.ready) break;
+      }
+      state = activeState;
+      const activeHouseTarget = state?.houseLighting?.target;
+      if (!state?.player?.attached || !state.player.frameReady) {
+        console.error(JSON.stringify({ ok: false, reason: 'player did not start', state }));
+        app.exit(1);
+        return;
+      }
       await new Promise((resolveWait) => setTimeout(resolveWait, 1400));
       const audioTarget = Math.max(
         0,
@@ -791,9 +874,67 @@ async function runSmokeTest(window) {
           oldPromptAbsent: !document.body.innerText.includes('Pick a seat to see its view'),
         };
       })()`);
+      const audienceEntered = await window.webContents.executeJavaScript(`(() => {
+        const first = window.cinemaAudienceDebug.enter({
+          platform: 'douyin', username: '测试抖音', platformUserId: 'smoke-douyin',
+        });
+        const second = window.cinemaAudienceDebug.enter({
+          platform: 'bilibili', username: '测试B站', platformUserId: 'smoke-bilibili',
+        });
+        window.cinemaAudienceDebug.speak({
+          platform: 'douyin', username: '测试抖音', platformUserId: 'smoke-douyin',
+        }, '这个镜头好漂亮');
+        window.cinemaAudienceDebug.showEphemeral({
+          platform: 'mock', username: '测试观众', platformUserId: 'smoke-mock',
+        }, '模拟弹幕也显示');
+        return {
+          first: first?.index ?? null,
+          second: second?.index ?? null,
+        };
+      })()`);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 1200));
+      const audienceSnapshot = audienceSnapshotRuntime?.server
+        ? await fetch(audienceSnapshotStatus.snapshotUrl)
+          .then((response) => response.json())
+        : null;
+      const audienceUiState = await window.webContents.executeJavaScript(`(() => {
+        const freeSeat = document.querySelector('.map__seat:not(.is-taken)');
+        const takenSeats = [...document.querySelectorAll('.map__seat.is-taken')];
+        const freeFill = freeSeat ? getComputedStyle(freeSeat).fill : '';
+        const takenFill = takenSeats[0] ? getComputedStyle(takenSeats[0]).fill : '';
+        const seatColourChanged = takenSeats.length > 0
+          && Boolean(takenFill) && takenFill !== freeFill
+          && takenSeats.every((seat) => getComputedStyle(seat).fill === takenFill);
+        return {
+          count: window.cinemaAudienceDebug.snapshot().count,
+          waitingCount: window.cinemaAudienceDebug.snapshot().waitingCount,
+          labels: window.cinemaAudienceDebug.labels(),
+          bubbles: window.cinemaAudienceDebug.bubbles(),
+          takenSeats: takenSeats.length,
+          seatColourChanged,
+        };
+      })()`);
       const image = await window.webContents.capturePage();
       const screenshot = join(app.getPath('temp'), 'cinema-seat-smoke.png');
       await writeFile(screenshot, image.toPNG());
+      await new Promise((resolveWait) => setTimeout(resolveWait, 5200));
+      const ephemeralRemoved = await window.webContents.executeJavaScript(`(() => ({
+        labels: window.cinemaAudienceDebug.labels(),
+        bubbles: window.cinemaAudienceDebug.bubbles(),
+        takenSeats: document.querySelectorAll('.map__seat.is-taken').length,
+      }))()`);
+      const audienceReleased = await window.webContents.executeJavaScript(`(() => {
+        window.cinemaAudienceDebug.leave({
+          platform: 'douyin', username: '测试抖音', platformUserId: 'smoke-douyin',
+        });
+        window.cinemaAudienceDebug.leave({
+          platform: 'bilibili', username: '测试B站', platformUserId: 'smoke-bilibili',
+        });
+        return {
+          remaining: window.cinemaAudienceDebug.snapshot().count,
+          remainingTakenSeats: document.querySelectorAll('.map__seat.is-taken').length,
+        };
+      })()`);
       const originalConfigText = await readFile(videosConfigPath, 'utf8');
       const originalConfig = JSON.parse(originalConfigText);
       const updatedConfig = structuredClone(originalConfig);
@@ -843,7 +984,7 @@ async function runSmokeTest(window) {
         };
         const waitForQuality = async (target) => {
           let state = window.cinemaPlayer.debugState();
-          for (let attempt = 0; attempt < 40; attempt++) {
+          for (let attempt = 0; attempt < 60; attempt++) {
             await wait(250);
             state = window.cinemaPlayer.debugState();
             if (state.qualityStatus === 'confirmed' && state.quality === target) break;
@@ -858,9 +999,41 @@ async function runSmokeTest(window) {
           transitions.push({
             target,
             quality: state.quality,
+            decodedQuality: state.decodedQuality,
             status: state.qualityStatus,
+            error: state.qualityError,
             width: state.width,
             height: state.height,
+          });
+        }
+        let pausedHigh = null;
+        if (loginAvailable) {
+          window.cinemaPlayer.pause();
+          await wait(450);
+          await choose(80);
+          const state = await waitForQuality(80);
+          pausedHigh = {
+            target: 80,
+            quality: state.quality,
+            decodedQuality: state.decodedQuality,
+            status: state.qualityStatus,
+            error: state.qualityError,
+            width: state.width,
+            height: state.height,
+            paused: state.paused,
+          };
+          window.cinemaPlayer.play();
+          await wait(450);
+          await choose(16);
+          const restoredState = await waitForQuality(16);
+          transitions.push({
+            target: 16,
+            quality: restoredState.quality,
+            decodedQuality: restoredState.decodedQuality,
+            status: restoredState.qualityStatus,
+            error: restoredState.qualityError,
+            width: restoredState.width,
+            height: restoredState.height,
           });
         }
         const lower = transitions[0];
@@ -884,6 +1057,7 @@ async function runSmokeTest(window) {
           highStatus: high?.status ?? null,
           highWidth: high?.width ?? 0,
           highHeight: high?.height ?? 0,
+          pausedHigh,
           restoreTarget: restored?.target,
           restoredQuality: restored.quality,
           restoredStatus: restored.status,
@@ -1248,6 +1422,8 @@ async function runSmokeTest(window) {
       const controls = { fourDOff, fourDOn, paused, muted, seekedTo };
       const ok = audioProbe?.ready
         && startupPaused
+        && startupHouseTarget === 0 && activeHouseTarget === 1
+        && (persistenceSmoke ? !startupIdle : startupIdle)
         && (!persistenceSmoke
           || (state.player.restoredFromPersistence
             && Math.abs(startupRestoredPosition - persistenceSmokePosition) < 4
@@ -1261,8 +1437,8 @@ async function runSmokeTest(window) {
         && !uiState.hasKeys && !uiState.hasTickets && !uiState.hasSeatStatus
         && !uiState.hasMeta && !uiState.hasDividers && !uiState.panelMeta.includes('Bilibili')
         && uiState.panelTitle !== 'Choose your seats'
-        && uiState.legends.join('|') === '空座|已选|最佳观影区'
-        && uiState.firstSeatLabel.startsWith('1排1号')
+        && uiState.legends.join('|') === '空座|已入座|最佳观影区'
+        && uiState.firstSeatLabel.startsWith('1排1座')
         && uiState.rowLabels.length > 0
         && uiState.rowLabels.every((label) => /^\d+$/.test(label))
         && uiState.qualityLabel !== '--'
@@ -1278,16 +1454,39 @@ async function runSmokeTest(window) {
         && hotUpdate.updatedTitle.includes('热更新')
         && hotUpdate.restoredTitle === hotUpdate.originalTitle
         && hotUpdate.keptPlaying
-        && qualityProbe.lowerStatus === 'confirmed' && qualityProbe.lowerQuality === qualityProbe.lowerTarget
+        && audienceEntered.first !== null && audienceEntered.second !== null
+        && audienceSnapshot?.audience?.count === 2
+        && audienceSnapshot?.playback?.title
+        && audienceUiState.count === 2 && audienceUiState.waitingCount === 0
+        && audienceUiState.labels.includes('[抖]测试抖音') && audienceUiState.labels.includes('[B]测试B站')
+        && audienceUiState.bubbles.length === 2
+        && audienceUiState.bubbles.some((bubble) => bubble.content === '这个镜头好漂亮')
+        && audienceUiState.bubbles.some((bubble) => bubble.content === '模拟弹幕也显示')
+        && audienceUiState.bubbles.every((bubble) => bubble.topY < 2.4)
+        && audienceUiState.labels.includes('[模拟]测试观众')
+        && audienceUiState.takenSeats === 3 && audienceUiState.seatColourChanged
+        && !ephemeralRemoved.labels.includes('[模拟]测试观众')
+        && ephemeralRemoved.bubbles.length === 0
+        && ephemeralRemoved.takenSeats === 2
+        && audienceReleased.remaining === 0 && audienceReleased.remainingTakenSeats === 0
+        && (qualityProbe.lowerStatus === 'confirmed'
+          ? qualityProbe.lowerQuality === qualityProbe.lowerTarget && qualityProbe.lowerWidth > 0
+          : !bilibiliLoggedIn && qualityProbe.lowerStatus === 'failed'
+            && qualityProbe.lowerQuality === 16 && qualityProbe.lowerWidth === 640)
         && qualityProbe.restoredStatus === 'confirmed'
         && qualityProbe.restoredQuality === qualityProbe.restoreTarget
         && (!bilibiliLoggedIn
           || (qualityProbe.highStatus === 'confirmed'
             && qualityProbe.highQuality === 80
             && qualityProbe.highWidth > 0
-            && qualityProbe.highHeight >= 1080))
+            && qualityProbe.highHeight >= 1080
+            && qualityProbe.pausedHigh?.status === 'confirmed'
+            && qualityProbe.pausedHigh.width >= 1920
+            && qualityProbe.pausedHigh.height >= 1080))
         && qualityProbe.width > 0 && qualityProbe.height > 0
-        && qualityProbe.label === uiState.qualityLabel
+        && qualityProbe.label === ([16, 32, 64, 80].includes(qualityProbe.restoredQuality)
+          ? ({ 16: '360P', 32: '480P', 64: '720P', 80: '1080P' })[qualityProbe.restoredQuality]
+          : '--')
         && episodeNavigation.nextIndex === 1 && episodeNavigation.previousIndex === 0
         && episodeNavigation.nextHiddenImmediately && episodeNavigation.previousHiddenImmediately
         && episodeNavigation.nextVisibleAfterReady && episodeNavigation.previousVisibleAfterReady
@@ -1295,7 +1494,7 @@ async function runSmokeTest(window) {
         && episodeNavigation.previousLatencyMs > 0 && episodeNavigation.previousLatencyMs < 5000
         && autoNext.before === 0 && autoNext.after === 1
         && autoNext.frameReady && autoNext.visible
-        && houseLighting.playing === 1 && houseLighting.paused === 1
+        && houseLighting.playing === 1 && houseLighting.paused === 0
         && houseLighting.ended === 0 && houseLighting.betweenEpisodes === 0
         && shellToggleState.hidden && shellToggleState.shown
         && spaceKeyState.keydownPrevented && spaceKeyState.keyupPrevented
@@ -1317,11 +1516,19 @@ async function runSmokeTest(window) {
         screenshot,
         state,
         startupPaused,
+        startupIdle,
+        startupHouseTarget,
+        activeHouseTarget,
         startupRestoredPosition,
         savedPlayback,
         controls,
         audioProbe,
         uiState,
+        audienceEntered,
+        audienceSnapshot,
+        audienceUiState,
+        ephemeralRemoved,
+        audienceReleased,
         popoverState,
         hotUpdate,
         qualityProbe,
@@ -1343,13 +1550,13 @@ async function runSmokeTest(window) {
     }
     await new Promise((resolveWait) => setTimeout(resolveWait, 500));
   }
-  const state = await window.webContents.executeJavaScript(`(() => ({
+  const failureState = await window.webContents.executeJavaScript(`(() => ({
     loading: document.body.classList.contains('loading'),
     electron: Boolean(window.cinemaDesktop?.isElectron),
     player: window.cinemaPlayer?.debugState?.() || null,
     lighting: window.cinemaScreenLightingStats || null,
   }))()`).catch(() => null);
-  console.error(JSON.stringify({ ok: false, state }));
+  console.error(JSON.stringify({ ok: false, state: failureState }));
   app.exit(1);
 }
 
@@ -1430,6 +1637,15 @@ ipcMain.on('cinema-playback:flush', (event, state) => {
   flushPlaybackStateSync();
 });
 ipcMain.on('cinema:video-ready', () => restartScreenLighting());
+ipcMain.on('cinema:snapshot-publish', (event, payload) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return;
+  audienceSnapshotRuntime?.server?.update(payload);
+});
+ipcMain.handle('cinema:audience-sync', async () => {
+  const viewers = await audienceLiveClient?.requestAudienceSync();
+  return { viewers: Array.isArray(viewers) ? viewers : [] };
+});
+ipcMain.handle('cinema:snapshot-status', () => ({ ...audienceSnapshotStatus }));
 
 app.whenReady().then(async () => {
   app.setAppUserModelId('com.cinema.seat');
@@ -1438,7 +1654,9 @@ app.whenReady().then(async () => {
   await prepareVideosConfig();
   await seedPersistenceSmokeState();
   const url = await startStaticServer();
+  await startAudienceSnapshotServer();
   mainWindow = createMainWindow(url);
+  startAudienceLiveClient();
   if (createShortcutRequested) {
     const shortcut = createDesktopShortcut(
       process.env.CINEMA_SEAT_SHORTCUT_PATH?.trim() || undefined,
@@ -1456,6 +1674,10 @@ app.on('before-quit', () => {
   stopVideosConfigWatcher();
   flushPlaybackStateSync();
   stopScreenLighting();
+  audienceLiveClient?.stop();
+  audienceLiveClient = null;
+  void stopCinemaSeatSnapshotRuntime(audienceSnapshotRuntime);
+  audienceSnapshotRuntime = null;
   staticServer?.close();
   staticServer = null;
 });

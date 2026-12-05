@@ -5,7 +5,7 @@ import {
 } from 'three/tsl';
 import {
   SCREEN, SCREEN_CENTER, ROWS, ROW_FRONT, ROW_DEPTH, ROW_RISE, ARC_CENTER_Z, AISLE_S, AISLE_WIDTH, SEATS_EDGE_S,
-  SEAT_S, SEAT_PITCH, ROOM, PLATFORM, STAGE, rowFloor, arcRadius, arcPoint, screenPoint,
+  SEAT_S, SEAT_PITCH, ROOM, PLATFORM, rowFloor, arcRadius, arcPoint, screenPoint,
 } from './layout.js';
 import { lit, houseLevel, houseDim, filmAverage, AMBER } from './light.js';
 
@@ -74,15 +74,6 @@ function buildFloor() {
     new THREE.Vector3(-wide, 0, -1), new THREE.Vector3(wide, 0, -1),
     new THREE.Vector3(wide, 0, ROW_FRONT + 2), new THREE.Vector3(-wide, 0, ROW_FRONT + 2), UP
   );
-  // A low stage under the screen.
-  const sx = STAGE.halfWidth;
-  const sz = STAGE.depth;
-  const sy = STAGE.height;
-  mesher.quad(new THREE.Vector3(-sx, sy, 0), new THREE.Vector3(sx, sy, 0), new THREE.Vector3(sx, sy, sz), new THREE.Vector3(-sx, sy, sz), UP);
-  mesher.quad(new THREE.Vector3(-sx, 0, sz), new THREE.Vector3(sx, 0, sz), new THREE.Vector3(sx, sy, sz), new THREE.Vector3(-sx, sy, sz), new THREE.Vector3(0, 0, 1));
-  for (const x of [-sx, sx]) {
-    mesher.quad(new THREE.Vector3(x, 0, 0), new THREE.Vector3(x, 0, sz), new THREE.Vector3(x, sy, sz), new THREE.Vector3(x, sy, 0), new THREE.Vector3(Math.sign(x), 0, 0));
-  }
   // One tread and riser per row, then the back cross-aisle.
   for (let row = 0; row <= PLATFORM; row++) {
     const rIn = arcRadius(row);
@@ -139,16 +130,6 @@ function buildStepLights() {
   });
   const material = new THREE.MeshBasicNodeMaterial();
   material.colorNode = AMBER.mul(mix(float(2.2), float(3.5), houseDim));
-  mesh.material = material;
-  return mesh;
-}
-
-// A soft light strip along the stage's front edge.
-function buildStageLight() {
-  const mesh = new THREE.Mesh(new THREE.BoxGeometry(STAGE.halfWidth * 2, 0.02, 0.02));
-  mesh.position.set(0, STAGE.height - 0.03, STAGE.depth + 0.011);
-  const material = new THREE.MeshBasicNodeMaterial();
-  material.colorNode = vec3(1, 0.7, 0.45).mul(0.32);
   mesh.material = material;
   return mesh;
 }
@@ -248,7 +229,6 @@ export function buildRoom({ poster, video }) {
 
   room.add(new THREE.Mesh(buildFloor(), carpetMaterial()));
   room.add(buildStepLights());
-  room.add(buildStageLight());
 
   const side = wallMaterial('z');
   const length = ROOM.back + 1;
@@ -278,22 +258,32 @@ export function buildRoom({ poster, video }) {
   screen.position.y = SCREEN_CENTER.y;
   room.add(screen);
 
-  // Ceiling downlights, part of the house lights.
-  const downlights = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.14, 0.14, 0.03, 24), null, 20);
+  // Ceiling downlights, split so the stand-up view can keep only the front two rows.
+  const downlightGeometry = new THREE.CylinderGeometry(0.14, 0.14, 0.03, 24);
+  const frontDownlights = new THREE.InstancedMesh(downlightGeometry, null, 8);
+  const rearDownlights = new THREE.InstancedMesh(downlightGeometry, null, 12);
   const matrix = new THREE.Matrix4();
-  let n = 0;
+  let frontIndex = 0;
+  let rearIndex = 0;
   for (const x of [-6, -2, 2, 6]) {
-    for (const z of [4, 9, 14, 19, 24]) downlights.setMatrixAt(n++, matrix.makeTranslation(x, H - 0.01, z));
+    for (const z of [4, 9]) {
+      frontDownlights.setMatrixAt(frontIndex++, matrix.makeTranslation(x, H - 0.01, z));
+    }
+    for (const z of [14, 19, 24]) {
+      rearDownlights.setMatrixAt(rearIndex++, matrix.makeTranslation(x, H - 0.01, z));
+    }
   }
   const downlightMaterial = new THREE.MeshBasicNodeMaterial();
   downlightMaterial.colorNode = vec3(1, 0.82, 0.62).mul(houseLevel(positionWorld.z).mul(4));
-  downlights.material = downlightMaterial;
-  room.add(downlights);
+  frontDownlights.material = downlightMaterial;
+  rearDownlights.material = downlightMaterial;
+  room.add(frontDownlights, rearDownlights);
 
   // Doors at the back, with exit signs above them and by the front.
   const doorMaterial = plainMaterial([0.02, 0.018, 0.018]);
   const exitMaterial = new THREE.MeshBasicNodeMaterial();
-  exitMaterial.colorNode = texture(exitTexture()).rgb.mul(2.2);
+  // The project links the sign glow to the house lights, so it fades when they go down.
+  exitMaterial.colorNode = texture(exitTexture()).rgb.mul(mix(float(2.2), float(0.8), houseDim));
   const platformY = rowFloor(PLATFORM);
   for (const x of [-7.3, 7.3]) {
     room.add(plane(1.5, 2.3, new THREE.Vector3(x, platformY + 1.15, ROOM.back - 0.02), Math.PI, doorMaterial));
@@ -339,5 +329,5 @@ export function buildRoom({ poster, video }) {
   beam.renderOrder = 10;
   room.add(beam);
 
-  return { room, showFilm, screen };
+  return { room, showFilm, screen, rearDownlights };
 }

@@ -103,7 +103,8 @@ Notes for coding agents working on this repo. Read [README.md](README.md) first 
   seat identifier. Within a row, numbering increases left-to-right from the audience looking
   at the screen. Space keydown/keyup inside the player shell must not activate a focused button.
 - `main.mjs` owns Electron keyboard handling so shortcuts also work while the B站 WebView
-  has focus: `Ctrl+H`, arrows for seek/volume. Player buttons and range controls intentionally
+  has focus: `Ctrl+H`, arrows for seek/volume, and `Ctrl+1` through `Ctrl+6` for the six
+  manual 4D effects. Player buttons and range controls intentionally
   suppress focus outlines. The production window maximizes before it is shown.
 - `Ctrl+Y` toggles the `has-curtain` class on the CSS3D screen surface, clipping the top 9%
   of the WebView to reveal the black screen backing without moving the video.

@@ -98,6 +98,8 @@ export class BilibiliPlayer {
     this.sources = [];
     this.sourceIndex = 0;
     this.preferredQuality = 80;
+    this.volumePreference = 1;
+    this.mutedPreference = false;
     this.bilibiliLoggedIn = false;
     this.qualityAutoRetryKey = '';
     this.autoplay = false;
@@ -175,6 +177,17 @@ export class BilibiliPlayer {
     const restoredQuality = Number(restored?.quality);
     if ([16, 32, 64, 80].includes(restoredQuality)) {
       this.preferredQuality = restoredQuality;
+    }
+    const restoredVolume = Number(restored?.volume);
+    if (Number.isFinite(restoredVolume)) {
+      const volume = Math.max(0, Math.min(1, restoredVolume));
+      this.volumePreference = volume;
+      this.mutedPreference = Boolean(restored?.muted) || volume === 0;
+      this.state = Object.freeze({
+        ...this.state,
+        volume,
+        muted: this.mutedPreference,
+      });
     }
     this.createWebview();
     if (restoredIndex >= 0) {
@@ -280,6 +293,8 @@ export class BilibiliPlayer {
       const preferred = Number(this.preferredQuality);
       this.publishState({
         ...payload,
+        volume: this.volumePreference,
+        muted: this.mutedPreference,
         quality: Number(payload.decodedQuality) || payload.quality,
         qualityTarget: [16, 32, 64, 80].includes(preferred) ? preferred : this.preferredQuality,
         decodedQuality: Number(payload.decodedQuality) || null,
@@ -289,6 +304,8 @@ export class BilibiliPlayer {
     if (payload.type === 'state') {
       this.publishState({
         ...payload,
+        volume: this.volumePreference,
+        muted: this.mutedPreference,
         quality: Number(payload.decodedQuality) || payload.quality,
         qualityTarget: this.preferredQuality,
         decodedQuality: Number(payload.decodedQuality) || null,
@@ -354,6 +371,7 @@ export class BilibiliPlayer {
       || previous.attached !== this.state.attached
       || previous.paused !== this.state.paused
       || previous.muted !== this.state.muted
+      || Math.abs(Number(previous.volume) - Number(this.state.volume)) > 0.0001
       || previous.quality !== this.state.quality
       || previous.width !== this.state.width
       || previous.height !== this.state.height
@@ -413,6 +431,8 @@ export class BilibiliPlayer {
       playbackId: this.sourceIndex + 1,
       preferredQuality: this.preferredQuality,
       requestQuality: this.bilibiliLoggedIn || this.preferredQuality <= 32,
+      volume: this.volumePreference,
+      muted: this.mutedPreference,
     });
   }
 
@@ -533,13 +553,16 @@ export class BilibiliPlayer {
   }
 
   setMuted(muted) {
-    this.publishState({ muted: Boolean(muted), volume: muted ? 0 : Math.max(0.6, this.state.volume) });
-    this.send({ type: 'mute', muted: Boolean(muted) });
+    this.mutedPreference = Boolean(muted);
+    this.publishState({ muted: this.mutedPreference });
+    this.send({ type: 'mute', muted: this.mutedPreference });
   }
 
   setVolume(volume) {
     const normalized = Math.max(0, Math.min(1, Number(volume) || 0));
-    this.publishState({ volume: normalized, muted: normalized === 0 });
+    this.volumePreference = normalized;
+    this.mutedPreference = normalized === 0;
+    this.publishState({ volume: normalized, muted: this.mutedPreference });
     this.send({ type: 'volume', volume: normalized });
   }
 
@@ -691,6 +714,8 @@ export class BilibiliPlayer {
       durationSeconds: Number.isFinite(Number(this.state.duration))
         ? Math.floor(Number(this.state.duration)) : null,
       quality: this.preferredQuality,
+      volume: this.volumePreference,
+      muted: this.mutedPreference,
       updatedAtMs: Date.now(),
     };
   }
@@ -704,6 +729,8 @@ export class BilibiliPlayer {
       snapshot.page,
       snapshot.positionSeconds,
       snapshot.quality,
+      snapshot.volume,
+      snapshot.muted,
     ].join(':');
     const now = Date.now();
     if (!force && signature === this.lastSaveSignature) return false;

@@ -1,6 +1,6 @@
 import * as THREE from 'three/webgpu';
 import {
-  SCREEN_CENTER, OVERVIEW_EYE, OVERVIEW_TARGET, ROWS, ROW_FRONT, ROW_DEPTH, STAGE, seatedEye, rowFloor,
+  SCREEN_CENTER, OVERVIEW_EYE, OVERVIEW_TARGET, ROWS, ROW_FRONT, ROW_DEPTH, seatedEye, rowFloor,
 } from './layout.js';
 
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -13,12 +13,18 @@ const smoothstep = (a, b, x) => {
 export const LOOK_AT = SCREEN_CENTER.clone().setY(SCREEN_CENTER.y - 1.4);
 export const toScreen = (from) => new THREE.Vector3().subVectors(LOOK_AT, from).normalize();
 const toOverview = (from) => new THREE.Vector3().subVectors(OVERVIEW_TARGET, from).normalize();
+const STANDING_DIRECTION = new THREE.Vector3(
+  0,
+  -Math.sin(THREE.MathUtils.degToRad(13)),
+  -Math.cos(THREE.MathUtils.degToRad(13)),
+).normalize();
 const eyeOf = (seat) => (seat ? seatedEye(seat) : OVERVIEW_EYE.clone());
-const gazeOf = (seat, from) => (seat ? toScreen(from) : toOverview(from));
+const gazeOf = (seat, from, standing = false) => (
+  seat ? toScreen(from) : standing ? STANDING_DIRECTION.clone() : toOverview(from)
+);
 
-// How high the seat backs (or the stage) reach at a point along the room.
+// How high the seat backs reach at a point along the room.
 function obstacleAt(z) {
-  if (z < STAGE.depth) return STAGE.height;
   const row = Math.floor((z - ROW_FRONT) / ROW_DEPTH);
   if (row < 0) return 0;
   return rowFloor(Math.min(row, ROWS)) + 1.12;
@@ -35,7 +41,7 @@ export class Rig {
     this.camera = camera;
     this.fade = fade;
     this.position = OVERVIEW_EYE.clone();
-    this.direction = toOverview(this.position);
+    this.direction = STANDING_DIRECTION.clone();
     this.seat = null;
     this.busy = false;
 
@@ -97,11 +103,11 @@ export class Rig {
   }
 
   // Fly to a seat (or back to the overview with null).
-  flyTo(seat, { onLeave, onArrive, quick = false } = {}) {
+  flyTo(seat, { onLeave, onArrive, quick = false, standing = false } = {}) {
     if (this.busy || seat === this.seat) return;
     const from = this.seat;
     this.busy = true;
-    if (this.reduced) return this.crossfadeTo(seat, { onLeave, onArrive });
+    if (this.reduced) return this.crossfadeTo(seat, { onLeave, onArrive, standing });
 
     const start = this.position.clone();
     const end = eyeOf(seat);
@@ -121,7 +127,7 @@ export class Rig {
       ease: 'power2.inOut',
       onUpdate: () => {
         this.position.copy(path.getPoint(flight.t));
-        const gaze = gazeOf(seat, this.position);
+        const gaze = gazeOf(seat, this.position, standing);
         this.direction.copy(startDirection).lerp(gaze, smoothstep(0, 0.85, flight.t)).normalize();
         if (!arrived && seat && flight.t > 0.62) {
           arrived = true;
@@ -136,7 +142,7 @@ export class Rig {
   }
 
   // Reduced motion: fade out, move, fade back in.
-  crossfadeTo(seat, { onLeave, onArrive }) {
+  crossfadeTo(seat, { onLeave, onArrive, standing = false }) {
     const from = this.seat;
     gsap.timeline({ onComplete: () => (this.busy = false) })
       .to(this.fade, { opacity: 1, duration: 0.25, ease: 'power1.in' })
@@ -145,7 +151,7 @@ export class Rig {
         if (seat) onArrive?.(seat, true);
         this.seat = seat;
         this.position.copy(eyeOf(seat));
-        this.direction.copy(gazeOf(seat, this.position));
+        this.direction.copy(gazeOf(seat, this.position, standing));
       })
       .to(this.fade, { opacity: 0, duration: 0.35, ease: 'power1.out' });
   }

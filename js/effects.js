@@ -4,7 +4,7 @@ import {
   normalize, length, cross, clamp, pow, abs, max, cameraPosition, cameraWorldMatrix, positionGeometry,
   instancedBufferAttribute, PI,
 } from 'three/tsl';
-import { SCREEN, STAGE, ROW_FRONT, ROW_DEPTH, ROW_RISE, ROWS, rowFloor } from './layout.js';
+import { SCREEN, ROW_FRONT, ROW_DEPTH, ROW_RISE, ROWS, rowFloor } from './layout.js';
 import { filmAverage, strobe, houseLevel } from './light.js';
 
 // The 4D effects. Everything moves on the GPU as a function of time and a random seed per
@@ -58,10 +58,10 @@ function cloudTexture(size = 128) {
   return map;
 }
 
-// Floor height under a point, roughly following the stage and the stepped rows.
+// Floor height under a point, roughly following the stepped rows.
 const floorUnder = Fn(([z]) => {
   const rows = clamp(z.sub(ROW_FRONT).div(ROW_DEPTH), 0, ROWS).mul(ROW_RISE).add(rowFloor(0));
-  return mix(mix(float(0), float(STAGE.height), smoothstep(STAGE.depth + 0.3, STAGE.depth - 0.3, z)), rows, smoothstep(ROW_FRONT - 0.3, ROW_FRONT + 0.3, z));
+  return rows.mul(smoothstep(ROW_FRONT - 0.3, ROW_FRONT + 0.3, z));
 });
 
 // Keeps a point inside a box that travels with the camera, so particles fill the space around you
@@ -118,6 +118,8 @@ export class Effects {
 
     this.levels = { fog: 0, smoke: 0, rain: 0, embers: 0, rumble: 0, sway: 0 };
     this.targets = { ...this.levels };
+    this.manual = { ...this.levels };
+    this.manualUntil = { ...this.levels };
     this.amount = {
       fog: uniform(0),
       smoke: uniform(0),
@@ -134,9 +136,9 @@ export class Effects {
       squash: 0.5,
       center: (seed) => {
         const phase = fract(uTime.div(fogLife).add(seed.x));
-        const fromStage = vec3(seed.y.mul(15).sub(7.5), 0, phase.mul(13).add(STAGE.depth));
+        const fromFront = vec3(seed.y.mul(15).sub(7.5), 0, phase.mul(13));
         const around = aroundCamera(vec3(seed.y.mul(16), 0, seed.z.mul(16).add(uTime.mul(0.5))), vec3(16, 100, 16));
-        const p = mix(fromStage, around, smoothstep(0.45, 0.55, seed.w));
+        const p = mix(fromFront, around, smoothstep(0.45, 0.55, seed.w));
         return vec3(p.x, floorUnder(p.z).add(seed.z.mul(0.5)).add(0.35).add(phase.mul(0.4)), p.z);
       },
       size: (seed) => mix(float(2.6), float(5), seed.z).mul(fract(uTime.div(fogLife).add(seed.x)).mul(0.6).add(0.7)),
@@ -268,6 +270,14 @@ export class Effects {
     });
   }
 
+  pulse(name, { duration = 4, intensity = 1 } = {}) {
+    if (!this.enabled || !Object.prototype.hasOwnProperty.call(this.levels, name)) return false;
+    const until = uTime.value + Math.max(0.2, Number(duration) || 4);
+    this.manual[name] = Math.max(this.manual[name], Math.max(0, Math.min(1, Number(intensity) || 1)));
+    this.manualUntil[name] = until;
+    return true;
+  }
+
   set(levels) {
     Object.assign(this.targets, levels);
   }
@@ -276,7 +286,10 @@ export class Effects {
     uTime.value = time;
     const k = 1 - Math.exp(-dt * 2.5);
     for (const name of Object.keys(this.levels)) {
-      const target = this.enabled ? this.targets[name] : 0;
+      let target = this.targets[name];
+      if (this.manualUntil[name] > uTime.value) target = Math.max(target, this.manual[name]);
+      else this.manual[name] = 0;
+      if (!this.enabled) target = 0;
       this.levels[name] += (target - this.levels[name]) * k;
     }
     this.amount.fog.value = this.levels.fog;

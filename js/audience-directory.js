@@ -1,8 +1,4 @@
-const PLATFORM_LABELS = Object.freeze({
-  douyin: '抖',
-  bilibili: 'B',
-  mock: '模拟',
-});
+const SUPPORTED_PLATFORMS = new Set(['douyin', 'bilibili', 'mock']);
 
 function normalizedText(value, max) {
   return typeof value === 'string'
@@ -13,7 +9,7 @@ function normalizedText(value, max) {
 export function normalizeAudienceViewer(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const platform = normalizedText(value.platform, 16).toLowerCase();
-  if (!PLATFORM_LABELS[platform]) return null;
+  if (!SUPPORTED_PLATFORMS.has(platform)) return null;
   const username = normalizedText(value.username, 100);
   if (!username) return null;
   return {
@@ -34,18 +30,18 @@ export function audienceViewerKey(viewer) {
     : `${normalized.platform}:name:${normalized.username.toLocaleLowerCase()}`;
 }
 
-export function audiencePlatformPrefix(platform) {
-  return PLATFORM_LABELS[String(platform || '').toLowerCase()] || '?';
-}
-
 export function audienceDisplayName(viewer, maxCharacters = 20) {
   const normalized = normalizeAudienceViewer(viewer);
   if (!normalized) return '';
   const characters = [...normalized.username];
-  const name = characters.length > maxCharacters
+  return characters.length > maxCharacters
     ? `${characters.slice(0, maxCharacters).join('')}…`
     : normalized.username;
-  return `[${audiencePlatformPrefix(normalized.platform)}]${name}`;
+}
+
+export function audienceNpcName(random = Math.random) {
+  const sample = Math.max(0, Math.min(0.999999999, Number(random()) || 0));
+  return '测'.repeat(2 + Math.floor(sample * 7));
 }
 
 export function audienceSeatPriority(seat) {

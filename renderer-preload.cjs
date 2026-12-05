@@ -33,6 +33,12 @@ contextBridge.exposeInMainWorld('cinemaDesktop', Object.freeze({
     ipcRenderer.on('cinema:player-key', handler);
     return () => ipcRenderer.removeListener('cinema:player-key', handler);
   },
+  on4DEffect: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_event, effect) => callback(String(effect || ''));
+    ipcRenderer.on('cinema:4d-effect', handler);
+    return () => ipcRenderer.removeListener('cinema:4d-effect', handler);
+  },
   onToggleCurtain: (callback) => {
     if (typeof callback !== 'function') return () => {};
     const handler = () => callback();

@@ -55,9 +55,6 @@ export const ROOM = {
   back: 26.6,
 };
 
-// A low stage under the screen.
-export const STAGE = { halfWidth: 7.4, depth: 2.6, height: 0.55 };
-
 // The back cross-aisle is "row 12" for walking purposes.
 export const PLATFORM = ROWS;
 
@@ -119,7 +116,6 @@ export const OVERVIEW_TARGET = new Vector3(0, 2.4, 9);
 
 // The best view: about two thirds back, in the middle (rows 6 to 8, seats 8 to 15).
 export const isBest = (seat) => seat.row >= 5 && seat.row <= 7 && seat.number >= 8 && seat.number <= 15;
-// Live-platform viewers own these seats for the current session. It starts empty:
-// the room has no scripted NPC audience.
+// Runtime occupants include the persistent test NPCs and current live viewers.
 export const TAKEN = new Set();
 export const isTaken = (seat) => TAKEN.has(seat.index);

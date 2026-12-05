@@ -12,14 +12,15 @@ import {
 } from '../electron/cinema-snapshot-runtime.mjs';
 import {
   audienceDisplayName,
+  audienceNpcName,
   audienceViewerKey,
   pickRandomFreeSeat,
 } from '../js/audience-directory.js';
 
-test('audience labels use platform prefixes and stable platform identities', () => {
-  assert.equal(audienceDisplayName({ platform: 'douyin', username: '小夏' }), '[抖]小夏');
-  assert.equal(audienceDisplayName({ platform: 'bilibili', username: '阿岚' }), '[B]阿岚');
-  assert.equal(audienceDisplayName({ platform: 'mock', username: '测试观众' }), '[模拟]测试观众');
+test('audience labels use usernames and stable platform identities', () => {
+  assert.equal(audienceDisplayName({ platform: 'douyin', username: '小夏' }), '小夏');
+  assert.equal(audienceDisplayName({ platform: 'bilibili', username: '阿岚' }), '阿岚');
+  assert.equal(audienceDisplayName({ platform: 'mock', username: '测试观众' }), '测试观众');
   assert.notEqual(
     audienceViewerKey({ platform: 'douyin', username: '同名' }),
     audienceViewerKey({ platform: 'bilibili', username: '同名' }),
@@ -32,6 +33,14 @@ test('audience labels use platform prefixes and stable platform identities', () 
     audienceViewerKey({ platform: 'douyin', username: '小夏', platformUserId: '42', presenceId: 'lease-1' }),
     audienceViewerKey({ platform: 'douyin', username: '小夏', platformUserId: '42', presenceId: 'lease-2' }),
   );
+});
+
+test('NPC names contain between two and eight test characters', () => {
+  for (let length = 2; length <= 8; length++) {
+    const sample = (length - 2 + 0.5) / 7;
+    const name = audienceNpcName(() => sample);
+    assert.equal(name, '测'.repeat(length));
+  }
 });
 
 test('random seat assignment only returns a free non-excluded seat', () => {

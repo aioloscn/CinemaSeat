@@ -164,6 +164,13 @@ input[type='range']:focus-visible {
   display: block;
 }
 
+.theater .cinema-effects-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
 .theater.is-over-seat {
   cursor: pointer;
 }
@@ -799,16 +806,23 @@ input[type='range']:focus-visible {
 .playlist-group__count {
   color: var(--color-text-faint);
   font-size: 0.72rem;
+  line-height: 1;
 }
 
 .playlist-group__chevron {
+  width: 0.45rem;
+  height: 0.45rem;
   display: block;
-  transform: rotate(90deg);
+  align-self: center;
+  border-right: 0.12rem solid currentColor;
+  border-bottom: 0.12rem solid currentColor;
+  transform: rotate(-45deg);
+  transform-origin: center;
   transition: transform 0.18s ease;
 }
 
 .playlist-group.is-expanded .playlist-group__chevron {
-  transform: rotate(-90deg);
+  transform: rotate(45deg);
 }
 
 .playlist-group__children {
@@ -1133,7 +1147,7 @@ body.seat-selector-only .toast {
 }
 
 .cinema-screen-surface.has-curtain .cinema-bilibili-webview {
-  clip-path: inset(9% 0 0 0);
+  clip-path: inset(var(--cinema-curtain-top, 9%) 0 0 0);
 }
 
 @media screen and (max-width: 900px), screen and (max-height: 720px) {

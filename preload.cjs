@@ -17,6 +17,8 @@ let config = {
   playbackId: 0,
   preferredQuality: 80,
   requestQuality: false,
+  volume: 1,
+  muted: false,
 };
 let video = null;
 let attachedToken = 0;
@@ -611,7 +613,13 @@ ipcRenderer.on(COMMAND_CHANNEL, (_event, command) => {
       preferredQuality: Number.isFinite(Number(command.preferredQuality))
         ? Number(command.preferredQuality) : 80,
       requestQuality: command.requestQuality !== false,
+      volume: Number.isFinite(Number(command.volume))
+        ? Math.max(0, Math.min(1, Number(command.volume))) : playbackVolume,
+      muted: command.muted === undefined
+        ? playbackMuted : Boolean(command.muted),
     };
+    playbackVolume = config.volume;
+    playbackMuted = config.muted || playbackVolume === 0;
     pausedByUser = !config.autoplay;
     if (!manualSeeked) startApplied = false;
     advanced = false;

@@ -115,6 +115,9 @@ function normalizePlaybackState(value) {
     page,
     quality: [16, 32, 64, 80].includes(Number(value.quality))
       ? Number(value.quality) : null,
+    volume: Number.isFinite(Number(value.volume))
+      ? Math.max(0, Math.min(1, Number(value.volume))) : 1,
+    muted: Boolean(value.muted),
     sourceIndex: Number.isSafeInteger(Number(value.sourceIndex)) ? Number(value.sourceIndex) : null,
     title: String(value.title || ''),
     positionSeconds: Math.floor(positionSeconds),
@@ -261,6 +264,8 @@ async function seedPersistenceSmokeState() {
     title: String(first.title || ''),
     positionSeconds: persistenceSmokePosition,
     durationSeconds: 1200,
+    volume: 0.73,
+    muted: false,
     updatedAtMs: Date.now(),
   });
   if (!fixture) return;
@@ -536,7 +541,29 @@ function handleElectronPlayerInput(event, input) {
     }
     return;
   }
+  const effectKey = /^([1-6])$/.exec(String(input.key || ''))
+    || /^Digit([1-6])$/.exec(String(input.code || ''));
+  if (input.control && !input.alt && !input.meta && effectKey) {
+    event.preventDefault();
+    sendToMainWindow('cinema:4d-effect', effectKey[1]);
+    return;
+  }
+  const arrowKey = {
+    Up: 'ArrowUp',
+    Down: 'ArrowDown',
+  }[input.key] || input.key;
+  if (input.control && !input.alt && !input.meta
+    && (arrowKey === 'ArrowUp' || arrowKey === 'ArrowDown')) {
+    event.preventDefault();
+    sendToMainWindow('cinema:player-key', arrowKey === 'ArrowUp' ? 'CurtainUp' : 'CurtainDown');
+    return;
+  }
   if (input.control || input.alt || input.meta) return;
+  if (input.code === 'Space' || input.key === ' ' || input.key === 'Spacebar') {
+    event.preventDefault();
+    sendToMainWindow('cinema:player-key', 'Space');
+    return;
+  }
   const aliases = {
     Left: 'ArrowLeft',
     Right: 'ArrowRight',
@@ -801,6 +828,7 @@ async function runSmokeTest(window) {
         : !state.player.attached && !state.player.frameReady)) {
       const startupPaused = state.player.paused === true;
       const startupIdle = !state.player.attached && !state.player.frameReady;
+      const startupVolume = Number(state.player.volume);
       const startupRestoredPosition = Number(state.player.currentTime) || 0;
       const startupHouseTarget = state.houseLighting?.target;
       await window.webContents.executeJavaScript('window.cinemaPlayer.play()');
@@ -909,6 +937,9 @@ async function runSmokeTest(window) {
           count: window.cinemaAudienceDebug.snapshot().count,
           waitingCount: window.cinemaAudienceDebug.snapshot().waitingCount,
           labels: window.cinemaAudienceDebug.labels(),
+          npc: window.cinemaAudienceDebug.npcState(),
+          label: window.cinemaAudienceDebug.labelState(),
+          bubbleStyle: window.cinemaAudienceDebug.bubbleState(),
           bubbles: window.cinemaAudienceDebug.bubbles(),
           takenSeats: takenSeats.length,
           seatColourChanged,
@@ -1088,7 +1119,41 @@ async function runSmokeTest(window) {
         document.querySelector('.dock__fx').getAttribute('aria-pressed') === 'true'
           && window.cinemaScreenLightingStats.enabled
       ))()`);
+      const effectShortcutInputs = [];
+      for (let number = 1; number <= 6; number++) {
+        handleElectronPlayerInput({
+          preventDefault() {
+            effectShortcutInputs.push(number);
+          },
+        }, {
+          type: 'keyDown',
+          key: String(number),
+          code: `Digit${number}`,
+          control: true,
+          alt: false,
+          meta: false,
+          isAutoRepeat: false,
+        });
+        await new Promise((resolveWait) => setTimeout(resolveWait, 40));
+      }
+      const effectShortcutStats = await window.webContents.executeJavaScript(
+        'window.cinema4DStats || null',
+      );
+      const effectLayerState = await window.webContents.executeJavaScript(`(() => {
+        const effects = document.querySelector('.cinema-effects-layer');
+        const css = document.querySelector('.css3d-layer');
+        return {
+          exists: Boolean(effects),
+          width: Number(effects?.width) || 0,
+          height: Number(effects?.height) || 0,
+          effectsZ: Number(getComputedStyle(effects).zIndex),
+          cssZ: Number(getComputedStyle(css).zIndex),
+        };
+      })()`);
       await new Promise((resolveWait) => setTimeout(resolveWait, 1700));
+      const effectsImage = await window.webContents.capturePage();
+      const effectsScreenshot = join(app.getPath('temp'), 'cinema-seat-smoke-effects.png');
+      await writeFile(effectsScreenshot, effectsImage.toPNG());
       const screenLightingAfterToggle = await window.webContents.executeJavaScript(`(() => ({
         frames: window.cinemaScreenLightingStats.frameCount,
         appliedFrames: window.cinemaScreenLightingStats.appliedFrameCount,
@@ -1126,6 +1191,14 @@ async function runSmokeTest(window) {
         const firstGroup = playlistPopover.querySelector('.playlist-group');
         const firstGroupButton = firstGroup?.querySelector('.playlist-group__button');
         const firstGroupChildren = firstGroup?.querySelector('.playlist-group__children');
+        const firstGroupCount = firstGroupButton?.querySelector('.playlist-group__count');
+        const firstGroupChevron = firstGroupButton?.querySelector('.playlist-group__chevron');
+        const countBox = firstGroupCount?.getBoundingClientRect();
+        const chevronBox = firstGroupChevron?.getBoundingClientRect();
+        const arrowCentered = Boolean(countBox && chevronBox)
+          && Math.abs(
+            countBox.top + countBox.height / 2 - (chevronBox.top + chevronBox.height / 2),
+          ) <= 1;
         const groupInitiallyCollapsed = firstGroupChildren?.hidden === true;
         firstGroupButton?.click();
         const groupExpanded = firstGroupButton?.getAttribute('aria-expanded') === 'true'
@@ -1146,6 +1219,7 @@ async function runSmokeTest(window) {
           playlistOpened,
           playlistItems,
           playlistGroups,
+          arrowCentered,
           groupInitiallyCollapsed,
           groupExpanded,
           groupCollapsedAgain,
@@ -1191,19 +1265,23 @@ async function runSmokeTest(window) {
         'window.cinemaPlayer.debugState().currentTime',
       );
       let electronInputPrevented = false;
-      const dispatchElectronInput = (key) => {
+      const dispatchElectronInput = (key, code = key) => {
+        let prevented = false;
         handleElectronPlayerInput({
           preventDefault() {
+            prevented = true;
             electronInputPrevented = true;
           },
         }, {
           type: 'keyDown',
           key,
+          code,
           control: false,
           alt: false,
           meta: false,
           isAutoRepeat: false,
         });
+        return prevented;
       };
       dispatchElectronInput('ArrowRight');
       await new Promise((resolveWait) => setTimeout(resolveWait, 600));
@@ -1229,6 +1307,19 @@ async function runSmokeTest(window) {
       await new Promise((resolveWait) => setTimeout(resolveWait, 1000));
       const volumeHiddenAfterDelay = await window.webContents.executeJavaScript(
         `document.querySelector('.volume-popover').hidden`,
+      );
+      const spacePausedBefore = await window.webContents.executeJavaScript(
+        'window.cinemaPlayer.debugState().paused',
+      );
+      const spaceInputPrevented = dispatchElectronInput(' ', 'Space');
+      await new Promise((resolveWait) => setTimeout(resolveWait, 800));
+      const spacePausedAfter = await window.webContents.executeJavaScript(
+        'window.cinemaPlayer.debugState().paused',
+      );
+      dispatchElectronInput(' ', 'Space');
+      await new Promise((resolveWait) => setTimeout(resolveWait, 800));
+      const spacePausedRestored = await window.webContents.executeJavaScript(
+        'window.cinemaPlayer.debugState().paused',
       );
       handleElectronPlayerInput({
         preventDefault() {
@@ -1275,6 +1366,49 @@ async function runSmokeTest(window) {
         return {
           classOn: surface?.classList.contains('has-curtain') || false,
           dataOn: surface?.dataset.curtain === '1',
+          height: Number(surface?.dataset.curtainHeight),
+          clip: view ? getComputedStyle(view).clipPath : '',
+        };
+      })()`);
+      handleElectronPlayerInput({
+        preventDefault() {
+          electronInputPrevented = true;
+        },
+      }, {
+        type: 'keyDown',
+        key: 'ArrowUp',
+        control: true,
+        alt: false,
+        meta: false,
+        isAutoRepeat: false,
+      });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+      const curtainUp = await window.webContents.executeJavaScript(`(() => {
+        const surface = document.querySelector('.cinema-screen-surface');
+        const view = document.querySelector('.cinema-bilibili-webview');
+        return {
+          height: Number(surface?.dataset.curtainHeight),
+          clip: view ? getComputedStyle(view).clipPath : '',
+        };
+      })()`);
+      handleElectronPlayerInput({
+        preventDefault() {
+          electronInputPrevented = true;
+        },
+      }, {
+        type: 'keyDown',
+        key: 'ArrowDown',
+        control: true,
+        alt: false,
+        meta: false,
+        isAutoRepeat: false,
+      });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+      const curtainDown = await window.webContents.executeJavaScript(`(() => {
+        const surface = document.querySelector('.cinema-screen-surface');
+        const view = document.querySelector('.cinema-bilibili-webview');
+        return {
+          height: Number(surface?.dataset.curtainHeight),
           clip: view ? getComputedStyle(view).clipPath : '',
         };
       })()`);
@@ -1308,11 +1442,26 @@ async function runSmokeTest(window) {
         volumeVisibleAfterDown,
         volumeVisibleAfterUp,
         volumeHiddenAfterDelay,
+        spaceInputPrevented,
+        spacePausedBefore,
+        spacePausedAfter,
+        spacePausedRestored,
         fullScreenEntered,
         fullScreenExited,
         curtainOn,
+        curtainUp,
+        curtainDown,
         curtainOff,
       };
+      const curtainTopPercent = Number.parseFloat(
+        keyboardState.curtainOn.clip.match(/inset\(([\d.]+)%/)?.[1] || '',
+      );
+      const curtainUpPercent = Number.parseFloat(
+        keyboardState.curtainUp.clip.match(/inset\(([\d.]+)%/)?.[1] || '',
+      );
+      const curtainDownPercent = Number.parseFloat(
+        keyboardState.curtainDown.clip.match(/inset\(([\d.]+)%/)?.[1] || '',
+      );
       await window.webContents.executeJavaScript('window.cinemaPlayer.pause()');
       await new Promise((resolveWait) => setTimeout(resolveWait, 450));
       const paused = await window.webContents.executeJavaScript('window.cinemaPlayer.debugState().paused');
@@ -1338,14 +1487,27 @@ async function runSmokeTest(window) {
           }
           return state;
         };
+        const waitForVisible = async () => {
+          for (let attempt = 0; attempt < 20; attempt++) {
+            if (Number(getComputedStyle(webview).opacity) === 1) return true;
+            await wait(50);
+          }
+          return false;
+        };
+        const switchVolume = 0.37;
+        window.cinemaPlayer.setVolume(switchVolume);
+        await wait(250);
+        const switchVolumeBefore = window.cinemaPlayer.debugState().volume;
         document.querySelector('.dock__next').click();
         const nextHiddenImmediately = Number(getComputedStyle(webview).opacity) === 0;
         const nextState = await waitForSource(1);
-        const nextVisibleAfterReady = Number(getComputedStyle(webview).opacity) === 1;
+        const nextVisibleAfterReady = await waitForVisible();
         document.querySelector('.dock__previous').click();
         const previousHiddenImmediately = Number(getComputedStyle(webview).opacity) === 0;
         const previousState = await waitForSource(0);
-        const previousVisibleAfterReady = Number(getComputedStyle(webview).opacity) === 1;
+        const previousVisibleAfterReady = await waitForVisible();
+        window.cinemaPlayer.setVolume(1);
+        await wait(200);
         return {
           nextIndex: nextState.sourceIndex,
           previousIndex: previousState.sourceIndex,
@@ -1355,6 +1517,9 @@ async function runSmokeTest(window) {
           previousVisibleAfterReady,
           nextLatencyMs: nextState.readyLatencyMs,
           previousLatencyMs: previousState.readyLatencyMs,
+          switchVolumeBefore,
+          nextVolume: nextState.volume,
+          previousVolume: previousState.volume,
         };
       })()`);
       const autoNext = await window.webContents.executeJavaScript(`(async () => {
@@ -1384,6 +1549,9 @@ async function runSmokeTest(window) {
         };
       })()`);
       if (persistenceSmoke) {
+        await window.webContents.executeJavaScript(
+          'window.cinemaPlayer.setVolume(0.42)',
+        );
         await new Promise((resolveWait) => setTimeout(resolveWait, 1200));
       }
       const savedPlayback = persistenceSmoke ? await loadStoredPlaybackState() : null;
@@ -1419,6 +1587,30 @@ async function runSmokeTest(window) {
         const betweenEpisodes = window.cinemaHouseLightStats.target;
         return { playing, paused, ended, betweenEpisodes };
       })()`);
+      const standView = await window.webContents.executeJavaScript(`(async () => {
+        const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
+        const freeSeat = document.querySelector('.map__seat:not(.is-taken)');
+        if (!freeSeat) return { ok: false, reason: 'no-free-seat' };
+        freeSeat.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        const stand = document.querySelector('.dock__stand');
+        for (let attempt = 0; attempt < 50 && stand.hidden; attempt++) await wait(50);
+        const visible = !stand.hidden;
+        stand.click();
+        let direction = window.cinemaCameraDebug.direction();
+        for (let attempt = 0; attempt < 60 && direction[1] > -0.15; attempt++) {
+          await wait(50);
+          direction = window.cinemaCameraDebug.direction();
+        }
+        return {
+          ok: true,
+          visible,
+          direction,
+          fov: window.cinemaCameraDebug.fov(),
+        };
+      })()`);
+      const standImage = await window.webContents.capturePage();
+      const standScreenshot = join(app.getPath('temp'), 'cinema-seat-stand.png');
+      await writeFile(standScreenshot, standImage.toPNG());
       const controls = { fourDOff, fourDOn, paused, muted, seekedTo };
       const ok = audioProbe?.ready
         && startupPaused
@@ -1427,9 +1619,16 @@ async function runSmokeTest(window) {
         && (!persistenceSmoke
           || (state.player.restoredFromPersistence
             && Math.abs(startupRestoredPosition - persistenceSmokePosition) < 4
+            && Math.abs(startupVolume - 0.73) < 0.02
             && savedPlayback?.bvid
-            && savedPlayback?.page >= 1))
+            && savedPlayback?.page >= 1
+            && Math.abs(Number(savedPlayback.volume) - 0.42) < 0.02))
         && fourDOff && fourDOn && fourDOffState.frames > 0 && fourDOffState.appliedFrames > 0
+        && effectShortcutInputs.length === 6
+        && effectShortcutStats?.count === 6 && effectShortcutStats?.last === '6'
+        && effectLayerState.exists
+        && effectLayerState.width > 0 && effectLayerState.height > 0
+        && effectLayerState.effectsZ > effectLayerState.cssZ
         && screenLightingAfterToggle.frames >= framesBeforeFourDToggle + 2
         && screenLightingAfterToggle.appliedFrames > 0
         && paused && muted && Math.abs(Number(seekedTo) - 12) < 3
@@ -1449,6 +1648,7 @@ async function runSmokeTest(window) {
         && popoverState.qualitySurvivesPointerDown
         && popoverState.playlistOpened && popoverState.playlistItems > 1 && popoverState.playlistClosed
         && popoverState.playlistGroups > 0
+        && popoverState.arrowCentered
         && popoverState.groupInitiallyCollapsed && popoverState.groupExpanded
         && popoverState.groupCollapsedAgain && popoverState.playlistScrollbar === 'none'
         && hotUpdate.updatedTitle.includes('热更新')
@@ -1458,17 +1658,33 @@ async function runSmokeTest(window) {
         && audienceSnapshot?.audience?.count === 2
         && audienceSnapshot?.playback?.title
         && audienceUiState.count === 2 && audienceUiState.waitingCount === 0
-        && audienceUiState.labels.includes('[抖]测试抖音') && audienceUiState.labels.includes('[B]测试B站')
+        && audienceUiState.labels.includes('测试抖音') && audienceUiState.labels.includes('测试B站')
+        && audienceUiState.npc.count === 208 && audienceUiState.npc.rows.length === 12
+        && audienceUiState.npc.rowCounts.slice(0, 8).every((count) => count === 22)
+        && audienceUiState.npc.rowCounts.slice(8).every((count) => count === 8)
+        && audienceUiState.npc.names.every((name) => /^测{2,8}$/.test(name))
+        && audienceUiState.label.maxScreenFontPx <= 20.01
+        && audienceUiState.label.minScreenFontPx < audienceUiState.label.maxScreenFontPx
+        && audienceUiState.label.depthTest
+        && audienceUiState.label.color === '#d8d8d8'
+        && audienceUiState.bubbleStyle.count === 2
+        && audienceUiState.bubbleStyle.screenFontPx.every((size) => size === 18)
+        && audienceUiState.bubbleStyle.tailGapPx.every((gap) => gap === 3)
+        && audienceUiState.bubbleStyle.paddingX.every((padding) => padding === 12)
+        && audienceUiState.bubbleStyle.paddingY.every((padding) => padding === 12)
+        && audienceUiState.bubbleStyle.backgroundAlpha.every((alpha) => alpha === 0.6)
         && audienceUiState.bubbles.length === 2
         && audienceUiState.bubbles.some((bubble) => bubble.content === '这个镜头好漂亮')
         && audienceUiState.bubbles.some((bubble) => bubble.content === '模拟弹幕也显示')
         && audienceUiState.bubbles.every((bubble) => bubble.topY < 2.4)
-        && audienceUiState.labels.includes('[模拟]测试观众')
-        && audienceUiState.takenSeats === 3 && audienceUiState.seatColourChanged
-        && !ephemeralRemoved.labels.includes('[模拟]测试观众')
+        && audienceUiState.labels.includes('测试观众')
+        && audienceUiState.takenSeats === audienceUiState.npc.count + 3
+        && audienceUiState.seatColourChanged
+        && !ephemeralRemoved.labels.includes('测试观众')
         && ephemeralRemoved.bubbles.length === 0
-        && ephemeralRemoved.takenSeats === 2
-        && audienceReleased.remaining === 0 && audienceReleased.remainingTakenSeats === 0
+        && ephemeralRemoved.takenSeats === audienceUiState.npc.count + 2
+        && audienceReleased.remaining === 0
+        && audienceReleased.remainingTakenSeats === audienceUiState.npc.count
         && (qualityProbe.lowerStatus === 'confirmed'
           ? qualityProbe.lowerQuality === qualityProbe.lowerTarget && qualityProbe.lowerWidth > 0
           : !bilibiliLoggedIn && qualityProbe.lowerStatus === 'failed'
@@ -1492,23 +1708,39 @@ async function runSmokeTest(window) {
         && episodeNavigation.nextVisibleAfterReady && episodeNavigation.previousVisibleAfterReady
         && episodeNavigation.nextLatencyMs > 0 && episodeNavigation.nextLatencyMs < 5000
         && episodeNavigation.previousLatencyMs > 0 && episodeNavigation.previousLatencyMs < 5000
+        && Math.abs(episodeNavigation.switchVolumeBefore - 0.37) < 0.01
+        && Math.abs(episodeNavigation.nextVolume - 0.37) < 0.01
+        && Math.abs(episodeNavigation.previousVolume - 0.37) < 0.01
         && autoNext.before === 0 && autoNext.after === 1
         && autoNext.frameReady && autoNext.visible
         && houseLighting.playing === 1 && houseLighting.paused === 0
         && houseLighting.ended === 0 && houseLighting.betweenEpisodes === 0
+        && standView.ok && standView.visible
+        && standView.direction[1] <= -0.15 && standView.direction[2] < -0.9
         && shellToggleState.hidden && shellToggleState.shown
         && spaceKeyState.keydownPrevented && spaceKeyState.keyupPrevented
         && spaceKeyState.buttonOutline === 'none' && Number.parseFloat(spaceKeyState.buttonBorderWidth) === 0
         && spaceKeyState.progressOutline === 'none' && Number.parseFloat(spaceKeyState.progressBorderWidth) === 0
         && keyboardState.electronInputPrevented
         && keyboardState.seekDelta >= 4 && keyboardState.seekDelta <= 8
-        && Math.abs(keyboardState.volumeDown - 0.9) < 0.06
-        && Math.abs(keyboardState.volumeUp - 1) < 0.06
+        && Math.abs(keyboardState.volumeDown - (persistenceSmoke ? 0.63 : 0.9)) < 0.06
+        && Math.abs(keyboardState.volumeUp - (persistenceSmoke ? 0.73 : 1)) < 0.06
         && keyboardState.volumeVisibleAfterDown && keyboardState.volumeVisibleAfterUp
         && keyboardState.volumeHiddenAfterDelay
+        && keyboardState.spaceInputPrevented
+        && keyboardState.spacePausedBefore !== keyboardState.spacePausedAfter
+        && keyboardState.spacePausedRestored === keyboardState.spacePausedBefore
         && keyboardState.fullScreenEntered && keyboardState.fullScreenExited
         && keyboardState.curtainOn.classOn && keyboardState.curtainOn.dataOn
-        && keyboardState.curtainOn.clip.includes('9%')
+        && Number.isFinite(curtainTopPercent)
+        && Math.abs(curtainTopPercent - 9) < 0.2
+        && keyboardState.curtainOn.height === 9
+        && keyboardState.curtainUp.height === 8
+        && Number.isFinite(curtainUpPercent)
+        && Math.abs(curtainUpPercent - 8) < 0.2
+        && keyboardState.curtainDown.height === 9
+        && Number.isFinite(curtainDownPercent)
+        && Math.abs(curtainDownPercent - 9) < 0.2
         && keyboardState.curtainOff.classOff && keyboardState.curtainOff.dataOff
         && !keyboardState.curtainOff.clip.includes('9%');
       console.log(JSON.stringify({
@@ -1517,6 +1749,7 @@ async function runSmokeTest(window) {
         state,
         startupPaused,
         startupIdle,
+        startupVolume,
         startupHouseTarget,
         activeHouseTarget,
         startupRestoredPosition,
@@ -1533,6 +1766,11 @@ async function runSmokeTest(window) {
         hotUpdate,
         qualityProbe,
         screenLightingAfterToggle,
+        effectShortcutStats,
+        effectLayerState,
+        effectsScreenshot,
+        standView,
+        standScreenshot,
         episodeNavigation,
         autoNext,
         houseLighting,

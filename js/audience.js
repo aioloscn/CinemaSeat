@@ -1,10 +1,11 @@
 import * as THREE from 'three/webgpu';
 import { vec3, positionWorld, normalWorld } from 'three/tsl';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { SCREEN, SEATS, TAKEN } from './layout.js';
+import { ROWS, SCREEN, SEATS, TAKEN } from './layout.js';
 import { lit } from './light.js';
 import {
   audienceDisplayName,
+  audienceNpcName,
   audienceViewerKey,
   normalizeAudienceViewer,
   pickRandomFreeSeat,
@@ -16,6 +17,20 @@ const HEAD_TOP = 1.2;
 const BUBBLE_DURATION_MS = 5000;
 const BUBBLE_PENDING_MS = 10_000;
 const BUBBLE_WORLD_HEIGHT = 0.34;
+const BUBBLE_FONT_PX = 34;
+const BUBBLE_LINE_HEIGHT_PX = 44;
+const BUBBLE_SCREEN_FONT_PX = 18;
+const BUBBLE_TAIL_GAP_PX = 3;
+const BUBBLE_PADDING_X = 12;
+const BUBBLE_PADDING_Y = 12;
+const BUBBLE_BACKGROUND_ALPHA = 0.6;
+const LABEL_TEXT_COLOR = '#d8d8d8';
+const LABEL_FONT_PX = 34;
+const LABEL_CANVAS_HEIGHT = 64;
+const LABEL_MAX_SCREEN_FONT_PX = 20;
+const LABEL_FAR_SCALE = 0.84;
+const NPCS_PER_ROW = 8;
+const FULL_NPC_ROWS = 8;
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
 const CLOTHES = [
@@ -45,27 +60,28 @@ function materialFor(palette) {
 function createLabelTexture(label) {
   const canvas = document.createElement('canvas');
   const context = canvas.getContext('2d');
-  const font = '600 38px Inter, "Segoe UI", sans-serif';
+  const font = `600 ${LABEL_FONT_PX}px Inter, "Segoe UI", sans-serif`;
   context.font = font;
-  const width = Math.max(160, Math.ceil(context.measureText(label).width + 54));
+  const width = Math.max(96, Math.ceil(context.measureText(label).width + 24));
   canvas.width = width;
-  canvas.height = 96;
+  canvas.height = LABEL_CANVAS_HEIGHT;
   context.font = font;
   context.textAlign = 'center';
   context.textBaseline = 'middle';
   context.fillStyle = 'rgba(5, 4, 4, 0.78)';
   context.beginPath();
-  context.roundRect(2, 8, canvas.width - 4, canvas.height - 16, 24);
+  context.roundRect(1, 3, canvas.width - 2, canvas.height - 6, 18);
   context.fill();
   context.strokeStyle = 'rgba(255, 240, 225, 0.18)';
-  context.lineWidth = 2;
+  context.lineWidth = 1.5;
   context.stroke();
-  context.fillStyle = '#f3ede6';
+  context.fillStyle = LABEL_TEXT_COLOR;
   context.fillText(label, canvas.width / 2, canvas.height / 2 + 1);
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.minFilter = THREE.LinearFilter;
   texture.magFilter = THREE.LinearFilter;
+  texture.userData.textColor = LABEL_TEXT_COLOR;
   return texture;
 }
 
@@ -74,15 +90,17 @@ function createLabelSprite(viewer, y) {
   const material = new THREE.SpriteNodeMaterial({
     map: texture,
     transparent: true,
-    depthTest: false,
+    depthTest: true,
     depthWrite: false,
   });
   const sprite = new THREE.Sprite(material);
-  const worldHeight = 0.18;
+  const worldHeight = 0.12;
   sprite.position.set(0, y, -0.02);
   sprite.scale.set(worldHeight * texture.image.width / texture.image.height, worldHeight, 1);
   sprite.center.set(0.5, 0);
   sprite.renderOrder = 20;
+  sprite.userData.aspect = texture.image.width / texture.image.height;
+  sprite.userData.textColor = texture.userData.textColor;
   return sprite;
 }
 
@@ -115,10 +133,10 @@ function bubbleLines(context, content, maxWidth, maxLines) {
 function createBubbleTexture(content) {
   const canvas = document.createElement('canvas');
   const context = canvas.getContext('2d');
-  const font = '600 34px Inter, "Segoe UI", sans-serif';
-  const lineHeight = 44;
-  const paddingX = 26;
-  const paddingY = 20;
+  const font = `600 ${BUBBLE_FONT_PX}px Inter, "Segoe UI", sans-serif`;
+  const lineHeight = BUBBLE_LINE_HEIGHT_PX;
+  const paddingX = BUBBLE_PADDING_X;
+  const paddingY = BUBBLE_PADDING_Y;
   const tailHeight = 16;
   context.font = font;
   const normalized = String(content || '')
@@ -133,11 +151,11 @@ function createBubbleTexture(content) {
   context.font = font;
   context.textAlign = 'center';
   context.textBaseline = 'middle';
-  context.fillStyle = 'rgba(5, 4, 4, 0.32)';
-  context.beginPath();
-  context.roundRect(5, 6, canvas.width - 10, canvas.height - tailHeight - 8, 24);
-  context.fill();
-  context.fillStyle = 'rgba(248, 244, 238, 0.96)';
+  context.save();
+  context.shadowColor = 'rgba(0, 0, 0, 0.34)';
+  context.shadowBlur = 9;
+  context.shadowOffsetY = 4;
+  context.fillStyle = `rgba(248, 244, 238, ${BUBBLE_BACKGROUND_ALPHA})`;
   context.beginPath();
   context.roundRect(2, 2, canvas.width - 4, canvas.height - tailHeight - 4, 24);
   context.fill();
@@ -147,6 +165,7 @@ function createBubbleTexture(content) {
   context.lineTo(canvas.width / 2 + 12, canvas.height - tailHeight - 2);
   context.closePath();
   context.fill();
+  context.restore();
   context.fillStyle = '#17110d';
   lines.forEach((line, index) => {
     context.fillText(
@@ -159,6 +178,7 @@ function createBubbleTexture(content) {
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.minFilter = THREE.LinearFilter;
   texture.magFilter = THREE.LinearFilter;
+  texture.userData.backgroundAlpha = BUBBLE_BACKGROUND_ALPHA;
   return texture;
 }
 
@@ -176,6 +196,11 @@ function createBubbleSprite(content, y) {
   sprite.scale.set(width, BUBBLE_WORLD_HEIGHT, 1);
   sprite.center.set(0.5, 0);
   sprite.renderOrder = 21;
+  sprite.userData.aspect = texture.image.width / texture.image.height;
+  sprite.userData.canvasHeight = texture.image.height;
+  sprite.userData.paddingX = BUBBLE_PADDING_X;
+  sprite.userData.paddingY = BUBBLE_PADDING_Y;
+  sprite.userData.backgroundAlpha = texture.userData.backgroundAlpha;
   sprite.userData.topY = y + BUBBLE_WORLD_HEIGHT;
   return sprite;
 }
@@ -196,6 +221,7 @@ export class Audience {
     this.random = random;
     this.nextShift = 2;
     this.nextBubbleSweep = 0;
+    this.labelWorldPosition = new THREE.Vector3();
 
     this.bodyGeometry = new RoundedBoxGeometry(0.44, 0.52, 0.26, 3, 0.11);
     this.bodyGeometry.translate(0, 0.74, 0);
@@ -203,6 +229,7 @@ export class Audience {
     this.headGeometry.scale(0.86, 1.05, 1);
     this.clothesMaterials = CLOTHES.map((palette) => materialFor(palette));
     this.hairMaterials = HAIR.map((palette) => materialFor(palette));
+    this.#seedNpcs();
   }
 
   enter(viewer, { excluded = this.getExcludedSeatIndices() } = {}) {
@@ -232,7 +259,8 @@ export class Audience {
       desired.set(audienceViewerKey(normalized), normalized);
     }
     for (const key of [...this.people.keys()]) {
-      if (!this.people.get(key)?.transient && !desired.has(key)) this.#remove(key, false);
+      const person = this.people.get(key);
+      if (!person?.transient && !person?.npc && !desired.has(key)) this.#remove(key, false);
     }
     for (const key of [...this.waiting.keys()]) {
       if (!desired.has(key)) this.waiting.delete(key);
@@ -249,7 +277,7 @@ export class Audience {
   clear(platform) {
     const normalizedPlatform = String(platform || '').toLowerCase();
     for (const [key, person] of [...this.people]) {
-      if (person.viewer.platform === normalizedPlatform) this.#remove(key, false);
+      if (!person.npc && person.viewer.platform === normalizedPlatform) this.#remove(key, false);
     }
     for (const [key, viewer] of [...this.waiting]) {
       if (viewer.platform === normalizedPlatform) this.waiting.delete(key);
@@ -261,14 +289,16 @@ export class Audience {
   }
 
   clearAll() {
-    for (const key of [...this.people.keys()]) this.#remove(key, false);
+    for (const [key, person] of [...this.people]) {
+      if (!person.npc) this.#remove(key, false);
+    }
     this.waiting.clear();
     this.pendingBubbles.clear();
   }
 
   snapshot() {
     const seated = [...this.people.values()]
-      .filter((person) => !person.transient)
+      .filter((person) => !person.transient && !person.npc)
       .sort((left, right) => left.seat.index - right.seat.index)
       .map((person) => ({
         platform: person.viewer.platform,
@@ -287,6 +317,45 @@ export class Audience {
     return [...this.people.values()]
       .sort((left, right) => left.seat.index - right.seat.index)
       .map((person) => audienceDisplayName(person.viewer));
+  }
+
+  npcState() {
+    const npcs = [...this.people.values()].filter((person) => person.npc);
+    const rowCounts = Array.from({ length: ROWS }, (_, row) =>
+      npcs.filter((person) => person.seat.row === row).length);
+    return {
+      count: npcs.length,
+      rows: [...new Set(npcs.map((person) => person.seat.row))].sort((left, right) => left - right),
+      rowCounts,
+      names: npcs.map((person) => person.viewer.username),
+    };
+  }
+
+  labelState() {
+    const labels = [...this.people.values()].map((person) => person.label);
+    const sizes = labels
+      .map((label) => Number(label.userData.screenFontPx))
+      .filter(Number.isFinite);
+    return {
+      maxScreenFontPx: sizes.length ? Math.max(...sizes) : 0,
+      minScreenFontPx: sizes.length ? Math.min(...sizes) : 0,
+      depthTest: labels.every((label) => label.material.depthTest),
+      color: labels[0]?.userData.textColor ?? null,
+    };
+  }
+
+  bubbleState() {
+    const bubbles = [...this.people.values()]
+      .map((person) => person.bubble)
+      .filter(Boolean);
+    return {
+      count: bubbles.length,
+      screenFontPx: bubbles.map((bubble) => bubble.userData.screenFontPx ?? null),
+      tailGapPx: bubbles.map((bubble) => bubble.userData.tailGapPx ?? null),
+      paddingX: bubbles.map((bubble) => bubble.userData.paddingX ?? null),
+      paddingY: bubbles.map((bubble) => bubble.userData.paddingY ?? null),
+      backgroundAlpha: bubbles.map((bubble) => bubble.userData.backgroundAlpha ?? null),
+    };
   }
 
   speak(viewer, content) {
@@ -358,6 +427,30 @@ export class Audience {
     return seat;
   }
 
+  #seedNpcs() {
+    for (let row = 0; row < ROWS; row++) {
+      const pool = SEATS.filter((seat) => seat.row === row);
+      const count = row < FULL_NPC_ROWS ? pool.length : Math.min(NPCS_PER_ROW, pool.length);
+      for (let index = 0; index < count; index++) {
+        const seatIndex = Math.floor(this.random() * pool.length);
+        const [seat] = pool.splice(seatIndex, 1);
+        const viewer = {
+          platform: 'mock',
+          username: audienceNpcName(this.random),
+          platformUserId: '',
+          presenceId: '',
+          eventId: '',
+        };
+        const key = `npc:${row + 1}:${seat.number}`;
+        TAKEN.add(seat.index);
+        const person = this.#createPerson(key, viewer, seat);
+        person.npc = true;
+        this.people.set(key, person);
+        this.onSeatChange({ seat, occupied: true, viewer });
+      }
+    }
+  }
+
   #createPerson(key, viewer, seat) {
     const height = 0.94 + Math.random() * 0.06;
     const width = 0.9 + Math.random() * 0.2;
@@ -376,7 +469,7 @@ export class Audience {
     const tilt = (Math.random() - 0.5) * 0.12;
     head.position.set(0, headY, -0.02);
     head.rotation.set(tilt, turn, 0, 'YXZ');
-    const label = createLabelSprite(viewer, HEAD_TOP * height + 0.2);
+    const label = createLabelSprite(viewer, HEAD_TOP * height + 0.02);
     root.add(body, head, label);
     this.group.add(root);
     return {
@@ -402,6 +495,7 @@ export class Audience {
     const direct = audienceViewerKey(normalized);
     if (this.people.has(direct)) return direct;
     for (const [key, person] of this.people) {
+      if (person.npc) continue;
       if (person.viewer.platform !== normalized.platform) continue;
       if (normalized.platformUserId && person.viewer.platformUserId
         && normalized.platformUserId !== person.viewer.platformUserId) continue;
@@ -414,10 +508,7 @@ export class Audience {
   #showBubble(person, content, durationMs = BUBBLE_DURATION_MS) {
     if (!person) return;
     this.#removeBubble(person);
-    const y = Math.min(
-      HEAD_TOP * person.height + 0.46,
-      SCREEN.bottom - BUBBLE_WORLD_HEIGHT - 0.18,
-    );
+    const y = person.label.position.y + person.label.scale.y;
     const bubble = createBubbleSprite(content, y);
     bubble.userData.content = content.replace(/\s+/g, ' ').trim().slice(0, 96);
     person.bubble = bubble;
@@ -475,6 +566,49 @@ export class Audience {
     }
   }
 
+  #updateLabels(camera) {
+    const pixelsPerRadian = window.innerHeight
+      / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) * 0.5));
+    const maxSpritePixels = LABEL_MAX_SCREEN_FONT_PX
+      * LABEL_CANVAS_HEIGHT / LABEL_FONT_PX;
+    for (const person of this.people.values()) {
+      person.label.getWorldPosition(this.labelWorldPosition);
+      const distance = Math.max(0.8, camera.position.distanceTo(this.labelWorldPosition));
+      const far = THREE.MathUtils.clamp((distance - 4) / 24, 0, 1);
+      const spritePixels = THREE.MathUtils.lerp(
+        maxSpritePixels,
+        maxSpritePixels * LABEL_FAR_SCALE,
+        far,
+      );
+      const angularHeight = spritePixels / pixelsPerRadian;
+      const worldHeight = distance * angularHeight;
+      person.label.userData.screenFontPx = spritePixels * LABEL_FONT_PX / LABEL_CANVAS_HEIGHT;
+      person.label.scale.set(
+        worldHeight * person.label.userData.aspect,
+        worldHeight,
+        1,
+      );
+      if (person.bubble) {
+        const bubblePixels = BUBBLE_SCREEN_FONT_PX
+          * person.bubble.userData.canvasHeight / BUBBLE_FONT_PX;
+        const bubbleWorldHeight = distance * bubblePixels / pixelsPerRadian;
+        const tailGap = distance * BUBBLE_TAIL_GAP_PX / pixelsPerRadian;
+        person.bubble.scale.set(
+          bubbleWorldHeight * person.bubble.userData.aspect,
+          bubbleWorldHeight,
+          1,
+        );
+        person.bubble.position.y = Math.min(
+          person.label.position.y + person.label.scale.y + tailGap,
+          SCREEN.bottom - bubbleWorldHeight - 0.04,
+        );
+        person.bubble.userData.topY = person.bubble.position.y + bubbleWorldHeight;
+        person.bubble.userData.screenFontPx = BUBBLE_SCREEN_FONT_PX;
+        person.bubble.userData.tailGapPx = BUBBLE_TAIL_GAP_PX;
+      }
+    }
+  }
+
   #remove(key, fillWaiting) {
     const person = this.people.get(key);
     if (!person) return null;
@@ -496,12 +630,13 @@ export class Audience {
     }
   }
 
-  update(dt) {
+  update(dt, camera = null) {
     this.nextBubbleSweep -= dt;
     if (this.nextBubbleSweep <= 0) {
       this.nextBubbleSweep = 0.35;
       this.#sweepBubbles(Date.now());
     }
+    if (camera) this.#updateLabels(camera);
     if (reducedMotion.matches || !this.people.size) return;
     this.nextShift -= dt;
     if (this.nextShift > 0) return;

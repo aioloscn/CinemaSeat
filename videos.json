@@ -2,7 +2,6 @@
   "version": 1,
   "sources": [
     {
-      "id": "唐探",
       "title": "唐人街探案1",
       "url": "https://www.bilibili.com/video/BV1B4L26NETe",
       "sort": 10,
@@ -36,37 +35,45 @@
       "end": "1:35:57"
     },
     {
+      "title": "鹿鼎记1",
+      "url": "https://www.bilibili.com/video/BV16P5RzuEvV",
+      "sort": 51,
+      "end": "1:46:57"
+    },
+    {
+      "title": "鹿鼎记2",
+      "url": "https://www.bilibili.com/video/BV11KLczwEcZ",
+      "sort": 52,
+      "end": "1:34:23"
+    },
+    {
+      "display": false,
       "title": "人在囧途",
       "url": "https://www.bilibili.com/video/BV18214zREFb",
       "sort": 60,
       "end": "1:29:42"
     },
     {
+      "display": false,
       "title": "泰囧",
       "url": "https://www.bilibili.com/video/BV1V88G6KEdN",
       "sort": 70,
       "end": "1:41:00"
     },
     {
+      "display": false,
       "title": "心花路放",
       "url": "https://www.bilibili.com/video/BV186bHziE5H",
       "sort": 80,
       "end": "1:51:26"
     },
     {
+      "display": false,
       "title": "烈日灼心",
       "url": "https://www.bilibili.com/video/BV1Ws411R717",
       "items": [
-        {
-          "page": 1,
-          "title": "烈日灼心上",
-          "sort": 90
-        },
-        {
-          "page": 2,
-          "title": "烈日灼心下",
-          "sort": 100
-        }
+        { "page": 1, "title": "上", "sort": 90 },
+        { "page": 2, "title": "下", "sort": 100 }
       ]
     },
     {

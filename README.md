@@ -14,7 +14,7 @@ A new take on the 2016 [Cinema Seat Preview Experiment](https://github.com/codro
 - The best viewing area is marked; seats are filled by real Douyin/Bilibili viewers when the AI anchor console is running.
 - Sound from the screen, placed in 3D, so you hear it from where you sit.
 - A 4D track cued to the film, with a switch to turn it off.
-- An audience in the taken seats, lit by the film. Nobody's head reaches a sightline to the screen, from any seat.
+- An audience in the taken seats, lit by the film. The first eight rows are fully occupied by persistent test NPCs, and the final four rows have eight NPCs each. Nobody's head reaches a sightline to the screen, from any seat.
 - A preloader taken from the film's first shot: a battery charging from 2% as the demo loads.
 - Tilt your phone to look around.
 - A fixed bottom player with previous/next, play/pause, seek bar, B站 quality, 4D,
@@ -24,12 +24,18 @@ A new take on the 2016 [Cinema Seat Preview Experiment](https://github.com/codro
 
 - Click a seat (in the room or on the map) to fly there. Drag to look around.
 - Arrow keys: jump into a seat, then move seat by seat (left and right) or row by row (up and down).
+- Stand up returns to a natural view that frames the two ceiling-light rows directly above the screen.
 - Use the bottom player for playback, seeking, quality and volume. Esc slides the player and seek bar out of view or back in.
+- Space pauses or resumes playback, including while the B站 WebView has focus.
+- Playback volume and mute state persist across restarts and video changes.
 - Rows are numbered 1–12 from the screen outwards; seats in each row are numbered left-to-right from the audience view.
 - Space is ignored while a player control has keyboard focus, so it never re-triggers the last clicked button.
 - Electron opens maximized. `Ctrl+H` toggles native fullscreen, left/right seek by 5 seconds,
   and up/down adjust volume by 10% without showing a player-side volume overlay.
-- `Ctrl+Y` toggles a black curtain over the top 9% of the big screen.
+- `Ctrl+Y` toggles a black curtain over the big screen. While it is open, `Ctrl+Up`
+  shortens it by 1%, and `Ctrl+Down` extends it by 1%.
+- While 4D is enabled, `Ctrl+1` toggles fog, `Ctrl+2` rain, `Ctrl+3` smoke,
+  `Ctrl+4` sparks, `Ctrl+5` a strobe flash, and `Ctrl+6` a seat jolt.
 - On the map, Tab in, then use the arrow keys and Enter.
 
 ## Installation
@@ -70,9 +76,9 @@ new port. The AI backend reads that discovery file and follows the fallback port
 
 The Electron main process also connects to `ws://127.0.0.1:8088/ws/console?client=cinema-seat`.
 `VIEWER_ENTERED` assigns a random free seat, while `VIEWER_LEFT`, platform disconnect/live-off
-events and periodic roster reconciliation remove the viewer. Names are rendered above the
-avatar as `[抖]昵称` for Douyin and `[B]昵称` for Bilibili. Occupied seats restore the grey
-state in the SVG seat map; the 3D seat fabric itself does not change colour.
+events and periodic roster reconciliation remove the viewer. Usernames are rendered above the
+avatar without platform prefixes. Occupied seats restore the grey state in the SVG seat map;
+the 3D seat fabric itself does not change colour.
 
 The backend keeps a 10-minute activity lease per viewer. Chat, gifts, likes and other valid
 live events renew the lease; inactivity removes the viewer and frees the seat. If that viewer
@@ -82,15 +88,16 @@ appears again later, CinemaSeat reconciles immediately and assigns a new random 
 viewer for about five seconds. Bubbles are capped below the bottom of the cinema screen.
 Audience allocation is tiered: middle-front central seats are used first, then middle-front
 sides, then rear-central seats; the final rows' side seats remain empty until everything else
-is occupied.
+is occupied. The first eight rows are fully occupied by NPCs; the final four rows each use
+eight randomly chosen NPC seats. NPCs are excluded from the AI audience snapshot.
 
 When no real platform is live, mock console messages can be used to test the effect. A mock
-viewer is transient: CinemaSeat creates `[模拟]用户名`, shows the bubble, and removes both the
-person and seat after the bubble disappears. Mock viewers are not added to the 10-minute
-audience roster or the AI snapshot.
+viewer is transient: CinemaSeat shows the username and bubble, then removes both the person
+and seat after the bubble disappears. Mock viewers are not added to the 10-minute audience
+roster or the AI snapshot.
 
 Start the AI backend first for live seats, then run CinemaSeat. If the backend is stopped,
-CinemaSeat continues to play normally with an empty auditorium and reconnects in the
+the NPC audience remains seated while CinemaSeat reconnects in the
 background. The bridge can be overridden with `CINEMA_SEAT_BACKEND_WS_URL`.
 
 Bilibili audio is routed through the guest preload into the same cinema-style graph as the

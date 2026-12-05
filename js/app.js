@@ -3,7 +3,7 @@ import { pass } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import {
   SCREEN,
-  SCREEN_CENTER,
+  ROOM,
   SEATS,
   ROW_NUMBERS,
   isTaken,
@@ -103,7 +103,8 @@ async function start() {
   const film = new Film(dom.video);
   await film.loadPoster('assets/charge-poster.jpg');
   progress(60);
-  const { room, showFilm, screen } = buildRoom({ poster: film.poster, video: film.texture });
+  const { room, showFilm, screen, rearDownlights } = buildRoom({ poster: film.poster, video: film.texture });
+  rearDownlights.visible = false;
   let rig = null;
   let map = null;
   let hovered = null;
@@ -117,7 +118,18 @@ async function start() {
     },
   });
   const effects = new Effects();
-  scene.add(room, seats.group, audience.group, effects.group);
+  scene.add(room, seats.group, audience.group);
+
+  // Keep 4D particles above the CSS3D video surface without covering the room.
+  const effectsRenderer = new THREE.WebGPURenderer({ antialias: true, alpha: true });
+  effectsRenderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
+  effectsRenderer.toneMapping = THREE.NeutralToneMapping;
+  effectsRenderer.setClearColor(0x000000, 0);
+  await effectsRenderer.init();
+  effectsRenderer.domElement.className = 'cinema-effects-layer';
+  dom.theater.append(effectsRenderer.domElement);
+  const effectsScene = new THREE.Scene();
+  effectsScene.add(effects.group);
 
   const cssRenderer = new CSS3DRenderer();
   cssRenderer.domElement.className = 'css3d-layer';
@@ -125,13 +137,25 @@ async function start() {
   const cssScene = new THREE.Scene();
   const playerSurface = document.createElement('div');
   playerSurface.className = 'cinema-screen-surface';
-  playerSurface.style.height = `${1200 * SCREEN.height / SCREEN.width}px`;
+  // The platform picture leaves 7% of the front-wall width black on each side.
+  const videoSurfaceWidth = ROOM.halfWidth * 2 * 0.86;
+  const videoSurfaceHeight = videoSurfaceWidth * 9 / 16;
+  const videoSurfaceBottom = 1;
+  const videoSurfaceCenterY = videoSurfaceBottom + videoSurfaceHeight / 2;
+  playerSurface.style.height = `${1200 * videoSurfaceHeight / videoSurfaceWidth}px`;
   playerSurface.style.display = 'none';
   let screenCurtainOpen = false;
-  window.cinemaDesktop?.onToggleCurtain?.(() => {
-    screenCurtainOpen = !screenCurtainOpen;
+  let screenCurtainHeight = 9;
+  const syncScreenCurtain = () => {
     playerSurface.classList.toggle('has-curtain', screenCurtainOpen);
     playerSurface.dataset.curtain = screenCurtainOpen ? '1' : '0';
+    playerSurface.dataset.curtainHeight = String(screenCurtainHeight);
+    playerSurface.style.setProperty('--cinema-curtain-top', `${screenCurtainHeight}%`);
+  };
+  syncScreenCurtain();
+  window.cinemaDesktop?.onToggleCurtain?.(() => {
+    screenCurtainOpen = !screenCurtainOpen;
+    syncScreenCurtain();
   });
   const playerMount = document.createElement('div');
   playerMount.className = 'cinema-screen-mount';
@@ -139,8 +163,8 @@ async function start() {
   playerMount.style.height = '100%';
   playerSurface.append(playerMount);
   const playerObject = new CSS3DObject(playerSurface);
-  playerObject.position.set(0, SCREEN_CENTER.y, 0.02);
-  playerObject.scale.setScalar(SCREEN.width / 1200);
+  playerObject.position.set(0, videoSurfaceCenterY, 0.02);
+  playerObject.scale.setScalar(videoSurfaceWidth / 1200);
   cssScene.add(playerObject);
 
   let bilibiliPlayer = null;
@@ -183,6 +207,7 @@ async function start() {
     camera.fov = THREE.MathUtils.clamp(THREE.MathUtils.radToDeg(vertical), 38, 78);
     camera.updateProjectionMatrix();
     renderer.setSize(width, height);
+    effectsRenderer.setSize(width, height);
     cssRenderer.setSize(width, height);
   }
   resize();
@@ -190,6 +215,7 @@ async function start() {
 
   // Compile the shaders before the first frame, so it doesn't stall.
   await renderer.compileAsync(scene, camera);
+  await effectsRenderer.compileAsync(effectsScene, camera);
   await document.fonts.ready;
   progress(92);
 
@@ -243,10 +269,11 @@ async function start() {
   const leave = (seat, instant) => seats.setFolded(seat.index, true, instant ? { duration: 0 } : { delay: 0.15 });
   const arrive = (seat, instant) => seats.setFolded(seat.index, false, instant ? { duration: 0 } : { duration: 0.4 });
 
-  function go(seat, quick = false) {
+  function go(seat, quick = false, { standing = false } = {}) {
     if (rig.busy || (seat && isTaken(seat)) || seat === rig.seat) return;
+    rearDownlights.visible = Boolean(seat);
     setHovered(null);
-    rig.flyTo(seat, { onLeave: leave, onArrive: arrive, quick });
+    rig.flyTo(seat, { onLeave: leave, onArrive: arrive, quick, standing });
     // The dock catches up when the flight ends.
     const wait = () => (rig.busy ? requestAnimationFrame(wait) : updateSeatUI());
     requestAnimationFrame(wait);
@@ -334,11 +361,18 @@ async function start() {
   window.cinemaAudienceDebug = {
     snapshot: () => audience.snapshot(),
     labels: () => audience.labels(),
+    npcState: () => audience.npcState(),
+    labelState: () => audience.labelState(),
+    bubbleState: () => audience.bubbleState(),
     bubbles: () => audience.bubbles(),
     speak: (viewer, content) => audience.speak(viewer, content),
     showEphemeral: (viewer, content) => audience.showEphemeral(viewer, content),
     enter: (viewer) => audience.enter(viewer),
     leave: (viewer) => audience.leave(viewer),
+  };
+  window.cinemaCameraDebug = {
+    direction: () => camera.getWorldDirection(new THREE.Vector3()).toArray(),
+    fov: () => camera.fov,
   };
 
   // ---- Pointer: drag to look, click or tap a seat ----
@@ -419,7 +453,7 @@ async function start() {
 
   // ---- The dock ----
 
-  dom.stand.addEventListener('click', () => go(null));
+  dom.stand.addEventListener('click', () => go(null, false, { standing: true }));
 
   let pendingLightFrame = null;
   let decodingLightFrame = false;
@@ -478,6 +512,41 @@ async function start() {
     setFx(!effects.enabled);
     toast(effects.enabled ? '4D effects on' : '4D effects off');
   });
+  const effect4DStats = { last: null, count: 0 };
+  window.cinema4DStats = effect4DStats;
+  const trigger4D = (key) => {
+    if (!effects.enabled) {
+      toast('4D 已关闭');
+      return false;
+    }
+    const labels = {
+      1: '雾气',
+      2: '下雨',
+      3: '烟雾',
+      4: '火星',
+      5: '闪灯',
+      6: '震椅',
+    };
+    if (!labels[key]) return false;
+    if (key === '1') effects.pulse('fog', { duration: 5, intensity: 1 });
+    if (key === '2') effects.pulse('rain', { duration: 5, intensity: 1 });
+    if (key === '3') effects.pulse('smoke', { duration: 5, intensity: 1 });
+    if (key === '4') {
+      effects.pulse('embers', { duration: 5, intensity: 0.9 });
+      effects.burst(camera, { speed: 7, spread: 1.6 });
+    }
+    if (key === '5') effects.flash([0.9, 0.95, 1], 1);
+    if (key === '6') {
+      rig.jolt(0.9);
+      effects.pulse('rumble', { duration: 2.5, intensity: 0.8 });
+    }
+    effect4DStats.last = key;
+    effect4DStats.count += 1;
+    toast(`4D：${labels[key]}`);
+    return true;
+  };
+  window.cinemaTrigger4D = trigger4D;
+  window.cinemaDesktop?.on4DEffect?.(trigger4D);
 
   const formatTime = (value) => {
     const seconds = Math.max(0, Math.floor(Number(value) || 0));
@@ -755,7 +824,6 @@ async function start() {
         count.textContent = String(group.entries.length);
         const chevron = document.createElement('span');
         chevron.className = 'playlist-group__chevron';
-        chevron.textContent = '›';
         chevron.setAttribute('aria-hidden', 'true');
         button.append(title, count, chevron);
         const children = document.createElement('div');
@@ -885,6 +953,19 @@ async function start() {
   });
 
   window.cinemaDesktop?.onPlayerKey?.((key) => {
+    if (key === 'Space') {
+      void togglePlay();
+      return;
+    }
+    if (key === 'CurtainUp' || key === 'CurtainDown') {
+      if (!screenCurtainOpen) return;
+      screenCurtainHeight = Math.max(
+        1,
+        Math.min(100, screenCurtainHeight + (key === 'CurtainUp' ? -1 : 1)),
+      );
+      syncScreenCurtain();
+      return;
+    }
     if (!bilibiliPlayer) return;
     if (key === 'ArrowLeft') {
       bilibiliPlayer.seekRelative(-5);
@@ -1077,7 +1158,6 @@ async function start() {
 
     film.update(dt);
     seats.update(dt);
-    audience.update(dt);
     cues.update(
       bilibiliPlayer ? 0 : dom.video.currentTime,
       bilibiliPlayer ? false : film.playing,
@@ -1085,6 +1165,7 @@ async function start() {
     );
     effects.update(dt, time, rig);
     rig.update(dt);
+    audience.update(dt, camera);
     houseLightStats.value = houseDim.value;
     if (bilibiliPlayer) {
       camera.position.toArray(listenerPosition);
@@ -1112,6 +1193,7 @@ async function start() {
     preview.render();
     pipeline.render();
     cssRenderer.render(cssScene, camera);
+    effectsRenderer.render(effectsScene, camera);
 
     if (first) {
       first = false;

@@ -73,6 +73,7 @@ export class SeatMap {
 
     // The seats.
     this.nodes = SEATS.map((seat) => {
+      const taken = isTaken(seat);
       const node = el('rect', {
         x: -3.8,
         y: -3.5,
@@ -80,9 +81,10 @@ export class SeatMap {
         height: 7,
         rx: 1.8,
         transform: `translate(${px(seat.position.x).toFixed(2)} ${py(seat.position.z).toFixed(2)}) rotate(${((-seat.angle * 180) / Math.PI).toFixed(2)})`,
-        class: `map__seat${isBest(seat) ? ' is-best' : ''}`,
+        class: `map__seat${isBest(seat) ? ' is-best' : ''}${taken ? ' is-taken' : ''}`,
         'data-index': seat.index,
-        'aria-label': `${seat.row + 1}排${seat.number}座${isBest(seat) ? '，最佳观影区' : ''}`,
+        'aria-label': `${seat.row + 1}排${seat.number}座`
+          + `${taken ? '，已入座' : ''}${isBest(seat) ? '，最佳观影区' : ''}`,
       });
       svg.append(node);
       return node;

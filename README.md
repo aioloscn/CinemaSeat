@@ -1,6 +1,6 @@
 # Cinema Seat Preview
 
-Pick a seat in a 3D cinema, fly to it and watch the film from there. The film lights the room as it plays, and a 4D track adds fog, drizzle, smoke, sparks, embers, strobes and seat motion at the right moments. Built with three.js, its WebGPU renderer and TSL (it falls back to WebGL 2 where WebGPU isn't available).
+Pick a seat in a 3D cinema, fly to it and watch the film from there. The film lights the room as it plays. Built with three.js, its WebGPU renderer and TSL (it falls back to WebGL 2 where WebGPU isn't available).
 
 A new take on the 2016 [Cinema Seat Preview Experiment](https://github.com/codrops/SeatPreview), which was made with CSS 3D transforms.
 
@@ -13,11 +13,10 @@ A new take on the 2016 [Cinema Seat Preview Experiment](https://github.com/codro
 - Fly to any seat by clicking it in the room or on the seat map. Hovering a seat on the map shows the live view from it.
 - The best viewing area is marked; seats are filled by real Douyin/Bilibili viewers when the AI anchor console is running.
 - Sound from the screen, placed in 3D, so you hear it from where you sit.
-- A 4D track cued to the film, with a switch to turn it off.
-- An audience in the taken seats, lit by the film. The first eight rows are fully occupied by persistent test NPCs, and the final four rows have eight NPCs each. Nobody's head reaches a sightline to the screen, from any seat.
+- An audience in the taken seats, lit by the film, plus an optional NPC test audience toggled with `Ctrl+N`. Nobody's head reaches a sightline to the screen, from any seat.
 - A preloader taken from the film's first shot: a battery charging from 2% as the demo loads.
 - Tilt your phone to look around.
-- A fixed bottom player with previous/next, play/pause, seek bar, B站 quality, 4D,
+- A fixed bottom player with previous/next, play/pause, seek bar, B站 quality,
   volume and a playlist popover.
 
 ## Controls
@@ -26,6 +25,9 @@ A new take on the 2016 [Cinema Seat Preview Experiment](https://github.com/codro
 - Arrow keys: jump into a seat, then move seat by seat (left and right) or row by row (up and down).
 - Stand up returns to a natural view that frames the two ceiling-light rows directly above the screen.
 - Use the bottom player for playback, seeking, quality and volume. Esc slides the player and seek bar out of view or back in.
+- Click the volume button to open its slider, then click it again to mute. The slider shows 0%
+  while muted; clicking again restores the previous audible volume and slider position. If the
+  slider was dragged to 0 manually, unmuting restores it to 65%.
 - Space pauses or resumes playback, including while the B站 WebView has focus.
 - Playback volume and mute state persist across restarts and video changes.
 - Rows are numbered 1–12 from the screen outwards; seats in each row are numbered left-to-right from the audience view.
@@ -34,8 +36,7 @@ A new take on the 2016 [Cinema Seat Preview Experiment](https://github.com/codro
   and up/down adjust volume by 10% without showing a player-side volume overlay.
 - `Ctrl+Y` toggles a black curtain over the big screen. While it is open, `Ctrl+Up`
   shortens it by 1%, and `Ctrl+Down` extends it by 1%.
-- While 4D is enabled, `Ctrl+1` toggles fog, `Ctrl+2` rain, `Ctrl+3` smoke,
-  `Ctrl+4` sparks, `Ctrl+5` a strobe flash, and `Ctrl+6` a seat jolt.
+- `Ctrl+N` toggles the optional NPC test audience.
 - On the map, Tab in, then use the arrow keys and Enter.
 
 ## Installation
@@ -58,9 +59,10 @@ Editing and saving `videos.json` updates the running playlist without restarting
 In a packaged build, place the editable file beside the application executable; if that
 location is not writable, the app falls back to its user-data directory.
 The desktop-only playback surface keeps the original `assets/charge.mp4` demo intact.
-External screen lighting is always active: the guest WebView is sampled at up to 15 FPS and
-the same wall/seat light patches react to the current picture. The 4D button continues to
-control only fog, rain, flashes, seat motion and other 4D effects.
+External screen lighting is sampled inside the guest WebView at up to 12.5 FPS as an 8x3
+RGB grid, so wall/seat reflections react to the picture without reading back full video frames.
+The room renders at 20 FPS while idle and 60 FPS while the camera or a preview is moving; the
+WebView video keeps its own frame rate.
 
 ## AI anchor bridge
 
@@ -88,8 +90,8 @@ appears again later, CinemaSeat reconciles immediately and assigns a new random 
 viewer for about five seconds. Bubbles are capped below the bottom of the cinema screen.
 Audience allocation is tiered: middle-front central seats are used first, then middle-front
 sides, then rear-central seats; the final rows' side seats remain empty until everything else
-is occupied. The first eight rows are fully occupied by NPCs; the final four rows each use
-eight randomly chosen NPC seats. NPCs are excluded from the AI audience snapshot.
+is occupied. When the NPC test audience is enabled, the first eight rows fill with NPCs and
+the final four rows receive eight NPCs each. NPCs never enter the AI audience snapshot.
 
 When no real platform is live, mock console messages can be used to test the effect. A mock
 viewer is transient: CinemaSeat shows the username and bubble, then removes both the person
@@ -97,7 +99,7 @@ and seat after the bubble disappears. Mock viewers are not added to the 10-minut
 roster or the AI snapshot.
 
 Start the AI backend first for live seats, then run CinemaSeat. If the backend is stopped,
-the NPC audience remains seated while CinemaSeat reconnects in the
+the real audience remains empty while CinemaSeat reconnects in the
 background. The bridge can be overridden with `CINEMA_SEAT_BACKEND_WS_URL`.
 
 Bilibili audio is routed through the guest preload into the same cinema-style graph as the

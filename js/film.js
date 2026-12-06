@@ -55,6 +55,23 @@ export class Film {
     if (instant) filmColors.forEach((c, i) => c.copy(this.targets[i]));
   }
 
+  // Apply the tiny RGB grid sampled from the Bilibili guest video. Rows arrive top-down.
+  applyExternalCells(cells) {
+    if (!Array.isArray(cells) || cells.length < CELLS_X * CELLS_Y * 3) return false;
+    for (let y = 0; y < CELLS_Y; y++) {
+      for (let x = 0; x < CELLS_X; x++) {
+        const source = (y * CELLS_X + x) * 3;
+        const target = this.targets[(CELLS_Y - 1 - y) * CELLS_X + x];
+        target.set(
+          toLinear(Math.min(1, Math.max(0, Number(cells[source]) / 255))),
+          toLinear(Math.min(1, Math.max(0, Number(cells[source + 1]) / 255))),
+          toLinear(Math.min(1, Math.max(0, Number(cells[source + 2]) / 255))),
+        );
+      }
+    }
+    return true;
+  }
+
   clearExternalLight() {
     this.targets.forEach((target) => target.set(0.012, 0.01, 0.008));
   }

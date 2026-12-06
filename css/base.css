@@ -164,13 +164,6 @@ input[type='range']:focus-visible {
   display: block;
 }
 
-.theater .cinema-effects-layer {
-  position: fixed;
-  inset: 0;
-  z-index: 3;
-  pointer-events: none;
-}
-
 .theater.is-over-seat {
   cursor: pointer;
 }
@@ -840,36 +833,6 @@ input[type='range']:focus-visible {
   cursor: pointer;
 }
 
-.dock__fx {
-  display: flex;
-  align-items: center;
-  gap: 0.45rem;
-  padding: 0.6rem 0.85rem;
-  border-radius: 999px;
-  background: rgba(255, 240, 225, 0.08);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--color-text-dim);
-  transition: background-color 0.2s, color 0.2s;
-}
-
-.dock__fx-dot {
-  width: 0.5rem;
-  height: 0.5rem;
-  border-radius: 50%;
-  background: var(--color-text-faint);
-  transition: background-color 0.2s, box-shadow 0.2s;
-}
-
-.dock__fx[aria-pressed='true'] {
-  color: var(--color-text);
-}
-
-.dock__fx[aria-pressed='true'] .dock__fx-dot {
-  background: var(--color-amber);
-  box-shadow: 0 0 0.6rem var(--color-amber);
-}
-
 .dock__round {
   flex: none;
   display: grid;
@@ -1075,8 +1038,7 @@ input[type='range']:focus-visible {
     border-radius: 1.5rem;
   }
 
-  .dock__button,
-  .dock__fx {
+  .dock__button {
     padding: 0.6rem 0.75rem;
   }
 

@@ -27,15 +27,13 @@ Notes for coding agents working on this repo. Read [README.md](README.md) first 
 | Path                 | What it is |
 | -------------------- | ---------- |
 | `js/layout.js`       | The room in metres: screen, rows, seats (position, number, arc angle), taken seats (seeded), best-seat region and eye heights. Everything else reads from here. |
-| `js/light.js`        | The lighting every material uses (`lit`, `lightAt`): the film's 8x3 light patches, the house lights (`houseDim`) and the 4D strobes (`strobe`). |
+| `js/light.js`        | The lighting every material uses (`lit`, `lightAt`): the film's 8x3 light patches and the house lights (`houseDim`). |
 | `js/room.js`         | Floor, stadium steps, aisle steps and their LEDs, stage, walls with sconces, ceiling lights, screen, doors, exit signs, projection booth and beam. |
 | `js/seats.js`        | Instanced seats (backs, cushions, armrests), folding cushions, hover/taken states, picking boxes. |
 | `js/film.js`         | The video, its texture, the poster, and sampling each frame into the light patches. |
-| `js/rig.js`          | The camera: flights between the overview and seats, head turn, drag to look, tilt, 4D rumble and sway. |
+| `js/rig.js`          | The camera: flights between the overview and seats, head turn, drag to look and tilt. |
 | `js/map.js`          | The SVG seat map. |
 | `js/preview.js`      | "View from this seat": renders the room from a seat into a texture, drawn into the map's preview window in the final pass. |
-| `js/effects.js`      | 4D particles (fog, smoke, drizzle, embers, spark bursts) and strobe flashes, all on the GPU. |
-| `js/cues.js`         | The 4D track: spans and events in seconds of `assets/charge.mp4`. |
 | `js/audio.js`        | The film's sound from two speakers at the screen, placed in 3D, plus a small room echo. |
 | `js/gyro.js`         | Tilt to look around on phones. |
 | `js/audience.js`     | Real platform viewers in randomly assigned seats, with head-top `[抖]/[B]` username labels. Heads stay at most 1.2 m above their floor; don't raise the head. |
@@ -54,17 +52,17 @@ Notes for coding agents working on this repo. Read [README.md](README.md) first 
 ## How it works
 
 - Units are metres. x to the right, y up, z from the screen (z = 0) to the back. Rows are arcs around `ARC_CENTER_Z`; a seat's place on its row is its arc length `s`.
-- Materials are `MeshBasicNodeMaterial`s whose colour is `albedo × lightAt(position, normal)`. There are no three.js lights. A new surface in the room should use `lit()` so the film and the strobes reach it.
-- The camera is `rig.position` plus `rig.direction`, with offsets added in `rig.update`: pointer head turn (seated only), drag, tilt, rumble, sway. Moves are `rig.flyTo(seat)`: one cubic curve lifted over the seat backs, the gaze held on the screen. With reduced motion, moves crossfade instead.
-- The 4D track only sets levels (`effects.set`) and fires events (flash, jolt, burst). Particle positions are functions of a per-particle seed and time in TSL; viewer-centred effects wrap into a box around the camera (`aroundCamera`). Effects that are off aren't drawn.
-- The final pass is `preview.composite(scene + bloom)`. The preview window in the HTML is just an empty frame; keep it free of `backdrop-filter`, or the preview gets blurred.
+- Materials are `MeshBasicNodeMaterial`s whose colour is `albedo × lightAt(position, normal)`. There are no three.js lights. A new surface in the room should use `lit()` so the film and house lights reach it.
+- The camera is `rig.position` plus `rig.direction`, with offsets added in `rig.update`: pointer head turn (seated only), drag and tilt. Moves are `rig.flyTo(seat)`: one cubic curve lifted over the seat backs, the gaze held on the screen. With reduced motion, moves crossfade instead.
+- The preview window is drawn into the rendered scene only while a seat preview is active. Its composite pipeline is warmed once behind the loader. The HTML element is just an empty frame; keep it free of `backdrop-filter`, or the preview gets blurred.
 - In Electron, the WebGL screen is hidden and a CSS3D surface at the same screen transform
   hosts the B站 WebView. The guest preload removes all player chrome; HUD commands must go
-  through `window.cinemaPlayer`, never by attaching controls to the guest page.
-- While the guest WebView exists, `main.mjs` subscribes to presentation frames, throttles them
-  to 15 FPS and sends 64x27 thumbnails to the renderer. `Film.sample()` turns them into the
-  same 8x3 light patches used by `charge.mp4`. This is independent of the 4D button, which
-  continues to control only the original effects layer.
+  through `window.cinemaPlayer`, never by attaching controls to the guest page. The CSS3D
+  transform is recomputed only after camera, FOV, or viewport changes.
+- The guest preload samples the B站 video into an 8x3 RGB grid at up to 12.5 FPS and sends the
+  tiny numeric grid to the renderer. `Film` turns it into the same light patches used by
+  `charge.mp4`. A low-rate `capturePage()` path remains only as a fallback. Page mutations
+  debounce video discovery by 250 ms; the 1.2 s interval remains the fallback.
 - CinemaSeat prefers `5195` for film/audience state and falls back to an ephemeral port when
   it is occupied. The actual URL is written to `%TEMP%\cinema-seat\snapshot.json` for the AI
   backend, and a startup toast reports the fallback or failure. The reverse bridge is a local
@@ -76,6 +74,10 @@ Notes for coding agents working on this repo. Read [README.md](README.md) first 
 - `LIVECHAT_RECEIVED` creates a five-second CanvasTexture speech bubble above the matching
   person. Bubble top stays below `SCREEN.bottom`; chat content is bounded and rendered in at
   most three lines.
+- Audience labels only recompute while the camera/viewport changes or a person/bubble marks
+  the label view dirty. A chat from an existing seated viewer shows immediately; a viewer
+  without a seat stays queued until roster sync assigns one, then shows after the 320 ms
+  placement delay.
 - `mock` chat creates a transient `[模拟]` person instead of a roster viewer. The person and
   seat are removed when the bubble expires and never enter the AI audience snapshot.
 - Seat allocation is tiered rather than globally random: middle-front central seats first,
@@ -96,15 +98,17 @@ Notes for coding agents working on this repo. Read [README.md](README.md) first 
   `videoWidth/videoHeight` reach that tier. Restricted options open the shared B站 login
   window; after login the guest reloads in place, resumes the saved position, and retries.
 - The fixed `.player-shell` groups the seek bar and dock. Escape toggles its `is-hidden`
-  state; there are no other global shortcuts. Quality and volume controls use local
-  popovers and are wired through `window.cinemaPlayer`. Previous/next and the right-aligned
-  playlist operate on the flattened `videos.json` source list through `BilibiliPlayer.select`.
+  state; there are no other global shortcuts. The volume button opens its slider on the first
+  click and toggles mute on subsequent clicks while it stays visible. Button mute displays a
+  0% slider and restores the previous volume on unmute; a manually zeroed slider restores to
+  65%. Quality and volume controls use local popovers and are wired through
+  `window.cinemaPlayer`. Previous/next and the right-aligned playlist operate on the flattened
+  `videos.json` source list through `BilibiliPlayer.select`.
 - Seat rows use numeric labels 1–12 and display as `1排1座` with no separator inside the
   seat identifier. Within a row, numbering increases left-to-right from the audience looking
   at the screen. Space keydown/keyup inside the player shell must not activate a focused button.
 - `main.mjs` owns Electron keyboard handling so shortcuts also work while the B站 WebView
-  has focus: `Ctrl+H`, arrows for seek/volume, and `Ctrl+1` through `Ctrl+6` for the six
-  manual 4D effects. Player buttons and range controls intentionally
+  has focus: `Ctrl+H` and arrows for seek/volume. Player buttons and range controls intentionally
   suppress focus outlines. The production window maximizes before it is shown.
 - `Ctrl+Y` toggles the `has-curtain` class on the CSS3D screen surface, clipping the top 9%
   of the WebView to reveal the black screen backing without moving the video.
@@ -120,4 +124,4 @@ Notes for coding agents working on this repo. Read [README.md](README.md) first 
 
 - The film, its cut and the credits.
 - The `<title>`, meta, frame links and tags (`#three.js #webgpu #tsl`).
-- The room's proportions (screen size and height, first-row distance), and the 4D cue times.
+- The room's proportions (screen size and height, first-row distance).

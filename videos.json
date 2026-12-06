@@ -54,21 +54,21 @@
       "end": "1:29:42"
     },
     {
-      "display": false,
+      "display": true,
       "title": "泰囧",
       "url": "https://www.bilibili.com/video/BV1V88G6KEdN",
       "sort": 70,
       "end": "1:41:00"
     },
     {
-      "display": false,
+      "display": true,
       "title": "心花路放",
       "url": "https://www.bilibili.com/video/BV186bHziE5H",
       "sort": 80,
       "end": "1:51:26"
     },
     {
-      "display": false,
+      "display": true,
       "title": "烈日灼心",
       "url": "https://www.bilibili.com/video/BV1Ws411R717",
       "items": [
@@ -103,6 +103,7 @@
       "end": "2:07:34"
     },
     {
+      "display": false,
       "title": "少年包青天",
       "platform": "youtube",
       "url": "https://www.youtube.com/playlist?list=PLvpAVnYN4lb37mfTV29H3T--lQ3uNUG-F",
@@ -190,7 +191,7 @@
       ]
     },
     {
-      "display": true,
+      "display": false,
       "title": "行尸走肉",
       "url": "https://www.bilibili.com/video/BV1qraW65ECz",
       "items": [

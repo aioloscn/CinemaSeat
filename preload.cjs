@@ -5,6 +5,9 @@ const EVENT_CHANNEL = 'cinema:player-event';
 const COMMAND_CHANNEL = 'cinema:player-command';
 const STYLE_ID = 'cinema-bilibili-video-only';
 const STATE_INTERVAL_MS = 250;
+const LIGHT_SAMPLE_INTERVAL_MS = 80;
+const LIGHT_CELLS_X = 8;
+const LIGHT_CELLS_Y = 3;
 const SPEAKER_POSITIONS = [
   [-3.6, 4.91, 0.3],
   [3.6, 4.91, 0.3],
@@ -24,6 +27,7 @@ let video = null;
 let attachedToken = 0;
 let observer = null;
 let scanTimer = 0;
+let scanDebounceTimer = 0;
 let lastStateAt = 0;
 let startApplied = false;
 let advanced = false;
@@ -37,6 +41,10 @@ let playbackMuted = false;
 let playbackVolume = 1;
 let videoReadyAnnounced = false;
 let videoReadyTimer = 0;
+let lightCanvas = null;
+let lightContext = null;
+let lastLightSampleAt = 0;
+let screenLightErrorReported = false;
 let spatialAudio = null;
 let spatialAudioState = {
   ready: false,
@@ -281,6 +289,53 @@ function installVideoOnlyStyle() {
   (document.head || document.documentElement).append(style);
 }
 
+function sampleVideoLight(target = video, force = false) {
+  if (!target || target.readyState < 2 || !target.videoWidth || !target.videoHeight) return false;
+  const now = performance.now();
+  if (!force && now - lastLightSampleAt < LIGHT_SAMPLE_INTERVAL_MS) return false;
+  lastLightSampleAt = now;
+  try {
+    if (!lightCanvas) {
+      lightCanvas = document.createElement('canvas');
+      lightCanvas.width = LIGHT_CELLS_X;
+      lightCanvas.height = LIGHT_CELLS_Y;
+      lightContext = lightCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!lightContext) return false;
+    lightContext.drawImage(target, 0, 0, LIGHT_CELLS_X, LIGHT_CELLS_Y);
+    const data = lightContext.getImageData(0, 0, LIGHT_CELLS_X, LIGHT_CELLS_Y).data;
+    const cells = new Array(LIGHT_CELLS_X * LIGHT_CELLS_Y * 3);
+    for (let index = 0; index < LIGHT_CELLS_X * LIGHT_CELLS_Y; index++) {
+      cells[index * 3] = data[index * 4];
+      cells[index * 3 + 1] = data[index * 4 + 1];
+      cells[index * 3 + 2] = data[index * 4 + 2];
+    }
+    screenLightErrorReported = false;
+    send('screen-light', {
+      cells,
+      observedAtMs: Date.now(),
+    });
+    return true;
+  } catch (error) {
+    if (!screenLightErrorReported) {
+      screenLightErrorReported = true;
+      send('screen-light-error', { message: error?.message || String(error) });
+    }
+    return false;
+  }
+}
+
+function followVideoLight(target, token) {
+  const frame = target.requestVideoFrameCallback?.bind(target);
+  if (!frame) return;
+  const next = () => {
+    if (video !== target || attachedToken !== token) return;
+    sampleVideoLight(target);
+    frame(next);
+  };
+  frame(next);
+}
+
 function activeEnd() {
   const configured = finiteTime(config.endSeconds);
   return configured === null ? finiteTime(video?.duration) : configured;
@@ -500,6 +555,7 @@ function announceVideoReady() {
   if (!video || videoReadyAnnounced) return;
   if (video.readyState < 1 || !video.videoWidth || !video.videoHeight) return;
   videoReadyAnnounced = true;
+  sampleVideoLight(video, true);
   send('video-ready', currentState());
   emitState(true);
   void refreshQualityOptions();
@@ -542,6 +598,8 @@ function attachVideo(next) {
   qualityRequested = false;
   clearTimeout(qualityTimer);
   clearTimeout(videoReadyTimer);
+  lastLightSampleAt = 0;
+  screenLightErrorReported = false;
   const events = [
     'loadedmetadata', 'durationchange', 'timeupdate', 'seeking', 'seeked',
     'loadeddata', 'canplay', 'play', 'playing', 'pause', 'ended', 'volumechange',
@@ -568,12 +626,16 @@ function attachVideo(next) {
       } else if (name === 'seeking' || name === 'seeked' || name === 'timeupdate') {
         maybeAdvance(name);
       }
+      if (name === 'playing' || name === 'seeked' || name === 'timeupdate') {
+        sampleVideoLight(next);
+      }
       emitState(name !== 'timeupdate');
     });
   }
   emitState(true);
   send('video-attached', currentState());
   scheduleQuality();
+  followVideoLight(next, token);
   if (next.readyState >= 1) scheduleVideoReady();
 }
 
@@ -589,14 +651,21 @@ function scanVideo() {
   disableDanmaku();
 }
 
+function scheduleVideoScan() {
+  clearTimeout(scanDebounceTimer);
+  scanDebounceTimer = window.setTimeout(scanVideo, 250);
+}
+
 function boot() {
   installVideoOnlyStyle();
   scanVideo();
   observer?.disconnect();
   if (document.body) {
-    observer = new MutationObserver(scanVideo);
+    observer = new MutationObserver(scheduleVideoScan);
     observer.observe(document.body, { childList: true, subtree: true });
   }
+  clearTimeout(scanDebounceTimer);
+  scanDebounceTimer = 0;
   clearInterval(scanTimer);
   scanTimer = window.setInterval(scanVideo, 1200);
   send('ready');

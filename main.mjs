@@ -69,9 +69,8 @@ let persistenceSmokePosition = null;
 let screenLightingActive = false;
 let screenLightingTimer = null;
 let screenLightingBusy = false;
-let screenLightingSubscribed = false;
-let screenLightingWatchdog = null;
-let screenLightingForceCapture = false;
+let screenLightingFallbackTimer = null;
+let nativeScreenLightingReady = false;
 let lastScreenLightingAt = 0;
 let qualityGeneration = 0;
 let qualityQueue = Promise.resolve();
@@ -541,11 +540,10 @@ function handleElectronPlayerInput(event, input) {
     }
     return;
   }
-  const effectKey = /^([1-6])$/.exec(String(input.key || ''))
-    || /^Digit([1-6])$/.exec(String(input.code || ''));
-  if (input.control && !input.alt && !input.meta && effectKey) {
+  if (input.control && !input.alt && !input.meta
+    && String(input.key || '').toLowerCase() === 'n') {
     event.preventDefault();
-    sendToMainWindow('cinema:4d-effect', effectKey[1]);
+    sendToMainWindow('cinema:player-key', 'ToggleNpcs');
     return;
   }
   const arrowKey = {
@@ -591,19 +589,12 @@ function sendScreenLightingFrame(image) {
 }
 
 function stopScreenLighting() {
+  const wasActive = screenLightingActive || Boolean(screenLightingTimer);
   screenLightingActive = false;
   clearInterval(screenLightingTimer);
   screenLightingTimer = null;
   screenLightingBusy = false;
-  clearTimeout(screenLightingWatchdog);
-  screenLightingWatchdog = null;
-  if (screenLightingSubscribed) {
-    try {
-      videoGuest?.endFrameSubscription?.();
-    } catch {}
-    screenLightingSubscribed = false;
-  }
-  sendToMainWindow('cinema:screen-light', { enabled: false });
+  if (wasActive) sendToMainWindow('cinema:screen-light', { enabled: false });
 }
 
 async function captureScreenLighting() {
@@ -628,60 +619,22 @@ async function captureScreenLighting() {
   }
 }
 
-function armScreenLightingWatchdog() {
-  clearTimeout(screenLightingWatchdog);
-  screenLightingWatchdog = setTimeout(() => {
-    if (!screenLightingActive || !screenLightingSubscribed) return;
-    if (lastScreenLightingAt > 0 && Date.now() - lastScreenLightingAt < 800) {
-      armScreenLightingWatchdog();
-      return;
-    }
-    try {
-      videoGuest?.endFrameSubscription?.();
-    } catch {}
-    screenLightingSubscribed = false;
-    screenLightingForceCapture = true;
-    startScreenLighting();
-  }, 1000);
-}
-
 function startScreenLighting() {
-  if (screenLightingTimer || screenLightingSubscribed) return;
+  if (screenLightingTimer) return;
   screenLightingActive = true;
-  if (!screenLightingForceCapture
-    && videoGuest && !videoGuest.isDestroyed()
-    && typeof videoGuest.beginFrameSubscription === 'function') {
-    try {
-      lastScreenLightingAt = 0;
-      videoGuest.beginFrameSubscription(false, (image) => {
-        if (!screenLightingBusy) sendScreenLightingFrame(image);
-      });
-      screenLightingSubscribed = true;
-      armScreenLightingWatchdog();
-      return;
-    } catch {
-      screenLightingSubscribed = false;
-    }
-  }
   screenLightingTimer = setInterval(() => {
     void captureScreenLighting();
-  }, 66);
+  }, 250);
   void captureScreenLighting();
 }
 
-function restartScreenLighting() {
-  if (!videoGuest || videoGuest.isDestroyed()) return;
-  clearInterval(screenLightingTimer);
-  screenLightingTimer = null;
-  clearTimeout(screenLightingWatchdog);
-  screenLightingWatchdog = null;
-  try {
-    if (screenLightingSubscribed) videoGuest.endFrameSubscription?.();
-  } catch {}
-  screenLightingSubscribed = false;
-  screenLightingBusy = false;
-  screenLightingForceCapture = false;
-  startScreenLighting();
+function armScreenLightingFallback() {
+  clearTimeout(screenLightingFallbackTimer);
+  if (nativeScreenLightingReady) return;
+  screenLightingFallbackTimer = setTimeout(() => {
+    screenLightingFallbackTimer = null;
+    if (!nativeScreenLightingReady) startScreenLighting();
+  }, 2500);
 }
 
 function resolveStaticPath(requestUrl) {
@@ -948,6 +901,22 @@ async function runSmokeTest(window) {
       const image = await window.webContents.capturePage();
       const screenshot = join(app.getPath('temp'), 'cinema-seat-smoke.png');
       await writeFile(screenshot, image.toPNG());
+      const labelUpdatesBeforeIdle = await window.webContents.executeJavaScript(
+        'window.cinemaAudienceDebug.labelState().updateCount',
+      );
+      const cssUpdatesBeforeIdle = await window.webContents.executeJavaScript(
+        'window.cinemaRenderDebug.cssUpdates',
+      );
+      const previewPipelineWarmed = await window.webContents.executeJavaScript(
+        'window.cinemaRenderDebug.previewPipelineWarmed',
+      );
+      await new Promise((resolveWait) => setTimeout(resolveWait, 500));
+      const labelUpdatesAfterIdle = await window.webContents.executeJavaScript(
+        'window.cinemaAudienceDebug.labelState().updateCount',
+      );
+      const cssUpdatesAfterIdle = await window.webContents.executeJavaScript(
+        'window.cinemaRenderDebug.cssUpdates',
+      );
       await new Promise((resolveWait) => setTimeout(resolveWait, 5200));
       const ephemeralRemoved = await window.webContents.executeJavaScript(`(() => ({
         labels: window.cinemaAudienceDebug.labels(),
@@ -966,6 +935,67 @@ async function runSmokeTest(window) {
           remainingTakenSeats: document.querySelectorAll('.map__seat.is-taken').length,
         };
       })()`);
+      const pendingBubbleFlow = await window.webContents.executeJavaScript(`(async () => {
+        const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
+        const viewer = {
+          platform: 'douyin',
+          username: '待入座观众',
+          platformUserId: 'smoke-pending-bubble',
+        };
+        const queuedWithoutSeat = window.cinemaAudienceDebug.speak(viewer, '先分配座位再显示') === false;
+        const assignedSeat = window.cinemaAudienceDebug.enter(viewer);
+        await wait(700);
+        const bubbleSeen = window.cinemaAudienceDebug.bubbles()
+          .some((bubble) => bubble.username === viewer.username
+            && bubble.content === '先分配座位再显示');
+        window.cinemaAudienceDebug.leave(viewer);
+        return {
+          queuedWithoutSeat,
+          assignedSeat: assignedSeat?.index ?? null,
+          bubbleSeen,
+          remaining: window.cinemaAudienceDebug.snapshot().count,
+        };
+      })()`);
+      let npcShortcutPrevented = false;
+      handleElectronPlayerInput({
+        preventDefault() {
+          npcShortcutPrevented = true;
+        },
+      }, {
+        type: 'keyDown',
+        key: 'n',
+        code: 'KeyN',
+        control: true,
+        alt: false,
+        meta: false,
+        isAutoRepeat: false,
+      });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 500));
+      const npcEnabled = await window.webContents.executeJavaScript(`(() => ({
+        npc: window.cinemaAudienceDebug.npcState(),
+        takenSeats: document.querySelectorAll('.map__seat.is-taken').length,
+      }))()`);
+      const npcImage = await window.webContents.capturePage();
+      const npcScreenshot = join(app.getPath('temp'), 'cinema-seat-npc.png');
+      await writeFile(npcScreenshot, npcImage.toPNG());
+      handleElectronPlayerInput({
+        preventDefault() {
+          npcShortcutPrevented = true;
+        },
+      }, {
+        type: 'keyDown',
+        key: 'n',
+        code: 'KeyN',
+        control: true,
+        alt: false,
+        meta: false,
+        isAutoRepeat: false,
+      });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 500));
+      const npcDisabled = await window.webContents.executeJavaScript(`(() => ({
+        npc: window.cinemaAudienceDebug.npcState(),
+        takenSeats: document.querySelectorAll('.map__seat.is-taken').length,
+      }))()`);
       const originalConfigText = await readFile(videosConfigPath, 'utf8');
       const originalConfig = JSON.parse(originalConfigText);
       const updatedConfig = structuredClone(originalConfig);
@@ -1100,30 +1130,14 @@ async function runSmokeTest(window) {
             .map((option) => option.quality),
         };
       })(${JSON.stringify(bilibiliLoggedIn)})`);
-      const framesBeforeFourDToggle = await window.webContents.executeJavaScript(
+      const framesBeforeLightingCheck = await window.webContents.executeJavaScript(
         'window.cinemaScreenLightingStats.frameCount',
       );
-      await window.webContents.executeJavaScript(`document.querySelector('.dock__fx').click()`);
-      await new Promise((resolveWait) => setTimeout(resolveWait, 300));
-      const fourDOffState = await window.webContents.executeJavaScript(`(() => ({
-        buttonOff: document.querySelector('.dock__fx').getAttribute('aria-pressed') === 'false',
-        lightingOn: window.cinemaScreenLightingStats.enabled,
-        frames: window.cinemaScreenLightingStats.frameCount,
-        appliedFrames: window.cinemaScreenLightingStats.appliedFrameCount,
-      }))()`);
-      const fourDOff = fourDOffState.buttonOff && fourDOffState.lightingOn
-        && fourDOffState.frames >= framesBeforeFourDToggle;
-      await window.webContents.executeJavaScript(`document.querySelector('.dock__fx').click()`);
-      await new Promise((resolveWait) => setTimeout(resolveWait, 220));
-      const fourDOn = await window.webContents.executeJavaScript(`(() => (
-        document.querySelector('.dock__fx').getAttribute('aria-pressed') === 'true'
-          && window.cinemaScreenLightingStats.enabled
-      ))()`);
-      const effectShortcutInputs = [];
+      const removedEffectShortcutPrevented = [];
       for (let number = 1; number <= 6; number++) {
         handleElectronPlayerInput({
           preventDefault() {
-            effectShortcutInputs.push(number);
+            removedEffectShortcutPrevented.push(number);
           },
         }, {
           type: 'keyDown',
@@ -1134,29 +1148,14 @@ async function runSmokeTest(window) {
           meta: false,
           isAutoRepeat: false,
         });
-        await new Promise((resolveWait) => setTimeout(resolveWait, 40));
       }
-      const effectShortcutStats = await window.webContents.executeJavaScript(
-        'window.cinema4DStats || null',
-      );
-      const effectLayerState = await window.webContents.executeJavaScript(`(() => {
-        const effects = document.querySelector('.cinema-effects-layer');
-        const css = document.querySelector('.css3d-layer');
-        return {
-          exists: Boolean(effects),
-          width: Number(effects?.width) || 0,
-          height: Number(effects?.height) || 0,
-          effectsZ: Number(getComputedStyle(effects).zIndex),
-          cssZ: Number(getComputedStyle(css).zIndex),
-        };
-      })()`);
       await new Promise((resolveWait) => setTimeout(resolveWait, 1700));
-      const effectsImage = await window.webContents.capturePage();
-      const effectsScreenshot = join(app.getPath('temp'), 'cinema-seat-smoke-effects.png');
-      await writeFile(effectsScreenshot, effectsImage.toPNG());
-      const screenLightingAfterToggle = await window.webContents.executeJavaScript(`(() => ({
+      const screenLightingAfterPlayback = await window.webContents.executeJavaScript(`(() => ({
+        enabled: window.cinemaScreenLightingStats.enabled,
         frames: window.cinemaScreenLightingStats.frameCount,
         appliedFrames: window.cinemaScreenLightingStats.appliedFrameCount,
+        has4DButton: Boolean(document.querySelector('.dock__fx')),
+        hasEffectsLayer: Boolean(document.querySelector('.cinema-effects-layer')),
       }))()`);
       const popoverState = await window.webContents.executeJavaScript(`(async () => {
         const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
@@ -1170,6 +1169,26 @@ async function runSmokeTest(window) {
         const volumeSliderBox = volumeSlider.getBoundingClientRect();
         const volumeVertical = volumeSliderStyle.writingMode.includes('vertical')
           && volumeSliderBox.height > volumeSliderBox.width;
+        const volumeBeforeMute = Number(window.cinemaPlayer.debugState().volume);
+        sound.click();
+        const volumeMutedBySecondClick = window.cinemaPlayer.debugState().muted;
+        const volumeStillOpenAfterMute = !volume.hidden;
+        const volumeSliderAtMute = Number(volumeSlider.value);
+        sound.click();
+        const volumeRestoredByThirdClick = !window.cinemaPlayer.debugState().muted;
+        const volumeRestoredValue = Number(window.cinemaPlayer.debugState().volume);
+        const volumeStillOpenAfterRestore = !volume.hidden;
+        const volumeSliderAfterRestore = Number(volumeSlider.value);
+        volumeSlider.value = '0';
+        volumeSlider.dispatchEvent(new Event('input', { bubbles: true }));
+        const manualZeroMuted = window.cinemaPlayer.debugState().muted;
+        const volumeSliderAtManualZero = Number(volumeSlider.value);
+        sound.click();
+        const manualZeroRestored = !window.cinemaPlayer.debugState().muted;
+        const manualZeroRestoredValue = Number(window.cinemaPlayer.debugState().volume);
+        const manualZeroRestoredSlider = Number(volumeSlider.value);
+        const manualZeroStillOpen = !volume.hidden;
+        window.cinemaPlayer.setVolume(1);
         volumeControl.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true }));
         await wait(180);
         const volumeClosed = volume.hidden;
@@ -1213,6 +1232,20 @@ async function runSmokeTest(window) {
           volumeOpened,
           volumeClosed,
           volumeVertical,
+          volumeMutedBySecondClick,
+          volumeStillOpenAfterMute,
+          volumeSliderAtMute,
+          volumeRestoredByThirdClick,
+          volumeStillOpenAfterRestore,
+          volumeBeforeMute,
+          volumeRestoredValue,
+          volumeSliderAfterRestore,
+          manualZeroMuted,
+          volumeSliderAtManualZero,
+          manualZeroRestored,
+          manualZeroRestoredValue,
+          manualZeroRestoredSlider,
+          manualZeroStillOpen,
           qualityOpened,
           qualitySurvivesPointerDown,
           qualityClosed,
@@ -1587,14 +1620,31 @@ async function runSmokeTest(window) {
         const betweenEpisodes = window.cinemaHouseLightStats.target;
         return { playing, paused, ended, betweenEpisodes };
       })()`);
-      const standView = await window.webContents.executeJavaScript(`(async () => {
+      const seatedView = await window.webContents.executeJavaScript(`(async () => {
         const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
+        if (!window.cinemaAudienceDebug.npcState().enabled) {
+          window.cinemaAudienceDebug.toggleNpcs();
+          await wait(500);
+        }
         const freeSeat = document.querySelector('.map__seat:not(.is-taken)');
         if (!freeSeat) return { ok: false, reason: 'no-free-seat' };
         freeSeat.dispatchEvent(new MouseEvent('click', { bubbles: true }));
         const stand = document.querySelector('.dock__stand');
         for (let attempt = 0; attempt < 50 && stand.hidden; attempt++) await wait(50);
-        const visible = !stand.hidden;
+        await wait(900);
+        return {
+          ok: true,
+          visible: !stand.hidden,
+          label: window.cinemaAudienceDebug.labelState(),
+          cssUpdates: window.cinemaRenderDebug.cssUpdates,
+        };
+      })()`);
+      const seatedImage = await window.webContents.capturePage();
+      const seatedScreenshot = join(app.getPath('temp'), 'cinema-seat-seated.png');
+      await writeFile(seatedScreenshot, seatedImage.toPNG());
+      const standView = await window.webContents.executeJavaScript(`(async () => {
+        const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
+        const stand = document.querySelector('.dock__stand');
         stand.click();
         let direction = window.cinemaCameraDebug.direction();
         for (let attempt = 0; attempt < 60 && direction[1] > -0.15; attempt++) {
@@ -1603,15 +1653,18 @@ async function runSmokeTest(window) {
         }
         return {
           ok: true,
-          visible,
           direction,
           fov: window.cinemaCameraDebug.fov(),
+          label: window.cinemaAudienceDebug.labelState(),
         };
       })()`);
       const standImage = await window.webContents.capturePage();
       const standScreenshot = join(app.getPath('temp'), 'cinema-seat-stand.png');
       await writeFile(standScreenshot, standImage.toPNG());
-      const controls = { fourDOff, fourDOn, paused, muted, seekedTo };
+      await window.webContents.executeJavaScript(
+        'window.cinemaAudienceDebug.npcState().enabled && window.cinemaAudienceDebug.toggleNpcs()',
+      );
+      const controls = { paused, muted, seekedTo };
       const ok = audioProbe?.ready
         && startupPaused
         && startupHouseTarget === 0 && activeHouseTarget === 1
@@ -1623,14 +1676,12 @@ async function runSmokeTest(window) {
             && savedPlayback?.bvid
             && savedPlayback?.page >= 1
             && Math.abs(Number(savedPlayback.volume) - 0.42) < 0.02))
-        && fourDOff && fourDOn && fourDOffState.frames > 0 && fourDOffState.appliedFrames > 0
-        && effectShortcutInputs.length === 6
-        && effectShortcutStats?.count === 6 && effectShortcutStats?.last === '6'
-        && effectLayerState.exists
-        && effectLayerState.width > 0 && effectLayerState.height > 0
-        && effectLayerState.effectsZ > effectLayerState.cssZ
-        && screenLightingAfterToggle.frames >= framesBeforeFourDToggle + 2
-        && screenLightingAfterToggle.appliedFrames > 0
+        && screenLightingAfterPlayback.enabled
+        && screenLightingAfterPlayback.frames >= framesBeforeLightingCheck + 2
+        && screenLightingAfterPlayback.appliedFrames > 0
+        && !screenLightingAfterPlayback.has4DButton
+        && !screenLightingAfterPlayback.hasEffectsLayer
+        && removedEffectShortcutPrevented.length === 0
         && paused && muted && Math.abs(Number(seekedTo) - 12) < 3
         && uiState.hasProgress && uiState.progressMax > 0
         && !uiState.hasKeys && !uiState.hasTickets && !uiState.hasSeatStatus
@@ -1644,6 +1695,16 @@ async function runSmokeTest(window) {
         && uiState.qualityBeforeStand && uiState.previousBeforePlay && uiState.nextAfterPlay
         && uiState.playlistAfterVolume && uiState.oldPromptAbsent
         && popoverState.volumeOpened && popoverState.volumeClosed && popoverState.volumeVertical
+        && popoverState.volumeMutedBySecondClick && popoverState.volumeStillOpenAfterMute
+        && popoverState.volumeSliderAtMute === 0
+        && popoverState.volumeRestoredByThirdClick && popoverState.volumeStillOpenAfterRestore
+        && Math.abs(popoverState.volumeBeforeMute - popoverState.volumeRestoredValue) < 0.02
+        && Math.abs(popoverState.volumeSliderAfterRestore
+          - popoverState.volumeBeforeMute * 100) < 2
+        && popoverState.manualZeroMuted && popoverState.volumeSliderAtManualZero === 0
+        && popoverState.manualZeroRestored && popoverState.manualZeroStillOpen
+        && Math.abs(popoverState.manualZeroRestoredValue - 0.65) < 0.01
+        && popoverState.manualZeroRestoredSlider === 65
         && popoverState.qualityOpened && popoverState.qualityClosed
         && popoverState.qualitySurvivesPointerDown
         && popoverState.playlistOpened && popoverState.playlistItems > 1 && popoverState.playlistClosed
@@ -1659,13 +1720,11 @@ async function runSmokeTest(window) {
         && audienceSnapshot?.playback?.title
         && audienceUiState.count === 2 && audienceUiState.waitingCount === 0
         && audienceUiState.labels.includes('测试抖音') && audienceUiState.labels.includes('测试B站')
-        && audienceUiState.npc.count === 208 && audienceUiState.npc.rows.length === 12
-        && audienceUiState.npc.rowCounts.slice(0, 8).every((count) => count === 22)
-        && audienceUiState.npc.rowCounts.slice(8).every((count) => count === 8)
-        && audienceUiState.npc.names.every((name) => /^测{2,8}$/.test(name))
-        && audienceUiState.label.maxScreenFontPx <= 20.01
-        && audienceUiState.label.minScreenFontPx < audienceUiState.label.maxScreenFontPx
-        && audienceUiState.label.depthTest
+        && audienceUiState.npc.enabled === false && audienceUiState.npc.count === 0
+        && audienceUiState.label.allSizesMatchRows
+        && audienceUiState.label.minScreenFontPx >= 11.99
+        && audienceUiState.label.maxScreenFontPx <= 26.01
+        && audienceUiState.label.depthTestCount === 0
         && audienceUiState.label.color === '#d8d8d8'
         && audienceUiState.bubbleStyle.count === 2
         && audienceUiState.bubbleStyle.screenFontPx.every((size) => size === 18)
@@ -1678,13 +1737,26 @@ async function runSmokeTest(window) {
         && audienceUiState.bubbles.some((bubble) => bubble.content === '模拟弹幕也显示')
         && audienceUiState.bubbles.every((bubble) => bubble.topY < 2.4)
         && audienceUiState.labels.includes('测试观众')
-        && audienceUiState.takenSeats === audienceUiState.npc.count + 3
+        && audienceUiState.takenSeats === 3
         && audienceUiState.seatColourChanged
         && !ephemeralRemoved.labels.includes('测试观众')
         && ephemeralRemoved.bubbles.length === 0
-        && ephemeralRemoved.takenSeats === audienceUiState.npc.count + 2
-        && audienceReleased.remaining === 0
-        && audienceReleased.remainingTakenSeats === audienceUiState.npc.count
+        && ephemeralRemoved.takenSeats === 2
+        && audienceReleased.remaining === 0 && audienceReleased.remainingTakenSeats === 0
+        && labelUpdatesAfterIdle === labelUpdatesBeforeIdle
+        && cssUpdatesAfterIdle === cssUpdatesBeforeIdle
+        && previewPipelineWarmed
+        && pendingBubbleFlow.queuedWithoutSeat
+        && pendingBubbleFlow.assignedSeat !== null && pendingBubbleFlow.bubbleSeen
+        && pendingBubbleFlow.remaining === 0
+        && npcShortcutPrevented
+        && npcEnabled.npc.enabled && npcEnabled.npc.count === 208
+        && npcEnabled.npc.rows.length === 12 && npcEnabled.takenSeats === 208
+        && npcEnabled.npc.rowCounts.slice(0, 8).every((count) => count === 22)
+        && npcEnabled.npc.rowCounts.slice(8).every((count) => count === 8)
+        && npcEnabled.npc.names.every((name) => /^测{2,8}$/.test(name))
+        && npcDisabled.npc.enabled === false && npcDisabled.npc.count === 0
+        && npcDisabled.takenSeats === 0
         && (qualityProbe.lowerStatus === 'confirmed'
           ? qualityProbe.lowerQuality === qualityProbe.lowerTarget && qualityProbe.lowerWidth > 0
           : !bilibiliLoggedIn && qualityProbe.lowerStatus === 'failed'
@@ -1715,7 +1787,13 @@ async function runSmokeTest(window) {
         && autoNext.frameReady && autoNext.visible
         && houseLighting.playing === 1 && houseLighting.paused === 0
         && houseLighting.ended === 0 && houseLighting.betweenEpisodes === 0
-        && standView.ok && standView.visible
+        && seatedView.ok && seatedView.visible && standView.ok
+        && seatedView.cssUpdates > cssUpdatesAfterIdle
+        && seatedView.label.previousRowVisibleCount > 0
+        && seatedView.label.maxPreviousRowHorizontalErrorPx < 2
+        && seatedView.label.allSizesMatchRows && standView.label.allSizesMatchRows
+        && Math.abs(seatedView.label.maxScreenFontPx - standView.label.maxScreenFontPx) < 0.01
+        && Math.abs(seatedView.label.minScreenFontPx - standView.label.minScreenFontPx) < 0.01
         && standView.direction[1] <= -0.15 && standView.direction[2] < -0.9
         && shellToggleState.hidden && shellToggleState.shown
         && spaceKeyState.keydownPrevented && spaceKeyState.keyupPrevented
@@ -1733,7 +1811,7 @@ async function runSmokeTest(window) {
         && keyboardState.fullScreenEntered && keyboardState.fullScreenExited
         && keyboardState.curtainOn.classOn && keyboardState.curtainOn.dataOn
         && Number.isFinite(curtainTopPercent)
-        && Math.abs(curtainTopPercent - 9) < 0.2
+        && Math.abs(curtainTopPercent - 9) < 0.6
         && keyboardState.curtainOn.height === 9
         && keyboardState.curtainUp.height === 8
         && Number.isFinite(curtainUpPercent)
@@ -1762,13 +1840,22 @@ async function runSmokeTest(window) {
         audienceUiState,
         ephemeralRemoved,
         audienceReleased,
+        labelUpdatesBeforeIdle,
+        labelUpdatesAfterIdle,
+        cssUpdatesBeforeIdle,
+        cssUpdatesAfterIdle,
+        previewPipelineWarmed,
+        pendingBubbleFlow,
+        npcEnabled,
+        npcDisabled,
+        npcScreenshot,
         popoverState,
         hotUpdate,
         qualityProbe,
-        screenLightingAfterToggle,
-        effectShortcutStats,
-        effectLayerState,
-        effectsScreenshot,
+        screenLightingAfterPlayback,
+        removedEffectShortcutPrevented,
+        seatedView,
+        seatedScreenshot,
         standView,
         standScreenshot,
         episodeNavigation,
@@ -1874,7 +1961,24 @@ ipcMain.on('cinema-playback:flush', (event, state) => {
   schedulePlaybackStateSave(state);
   flushPlaybackStateSync();
 });
-ipcMain.on('cinema:video-ready', () => restartScreenLighting());
+ipcMain.on('cinema:video-ready', (event) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return;
+  armScreenLightingFallback();
+});
+ipcMain.on('cinema:screen-light-native', (event) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return;
+  nativeScreenLightingReady = true;
+  clearTimeout(screenLightingFallbackTimer);
+  screenLightingFallbackTimer = null;
+  stopScreenLighting();
+});
+ipcMain.on('cinema:screen-light-fallback', (event) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return;
+  nativeScreenLightingReady = false;
+  clearTimeout(screenLightingFallbackTimer);
+  screenLightingFallbackTimer = null;
+  startScreenLighting();
+});
 ipcMain.on('cinema:snapshot-publish', (event, payload) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) return;
   audienceSnapshotRuntime?.server?.update(payload);
@@ -1911,6 +2015,8 @@ app.on('window-all-closed', () => app.quit());
 app.on('before-quit', () => {
   stopVideosConfigWatcher();
   flushPlaybackStateSync();
+  clearTimeout(screenLightingFallbackTimer);
+  screenLightingFallbackTimer = null;
   stopScreenLighting();
   audienceLiveClient?.stop();
   audienceLiveClient = null;

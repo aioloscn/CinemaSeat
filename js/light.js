@@ -4,8 +4,7 @@ import {
 } from 'three/tsl';
 import { SCREEN, screenPoint } from './layout.js';
 
-// The film lights the room. The current frame is split into 8x3 patches (film.js samples
-// their colours), and each patch lights every surface like a small area light on the screen.
+// Temporary comparison: the original 8x3 room-light grid.
 export const CELLS_X = 8;
 export const CELLS_Y = 3;
 export const CELLS = CELLS_X * CELLS_Y;
@@ -60,11 +59,8 @@ const houseLight = Fn(([p, n]) => {
   return HOUSE_COLOR.mul(houseLevel(p.z)).mul(n.y.mul(0.32).add(0.68).pow(2)).mul(houseGain);
 });
 
-// 4D strobes: a flash of coloured light from the walls, set by the cue track (effects.js).
-export const strobe = uniform(new Vector3());
-
-// All the light reaching a surface: the screen's, the house lights' and the strobes'.
-export const lightAt = Fn(([p, n]) => screenLight(p, n).add(houseLight(p, n)).add(strobe.mul(n.y.mul(0.3).add(0.7))));
+// All the light reaching a surface: the screen and the house lights.
+export const lightAt = Fn(([p, n]) => screenLight(p, n).add(houseLight(p, n)));
 
 // Everything in the room uses this: the surface colour under that light.
 export const lit = Fn(([albedo, p, n]) => albedo.mul(lightAt(p, n)));

@@ -48,6 +48,8 @@ export const HINGE = 0.75;
 
 export const EYE_SEATED = 1.13;
 export const EYE_STANDING = 1.62;
+export const SEATED_VIEW_BACK = 0.28;
+export const SEATED_VIEW_RISE = 0.08;
 
 export const ROOM = {
   halfWidth: 9,
@@ -106,7 +108,11 @@ for (let row = 0; row < ROWS; row++) {
 export const seatAt = (row, number) => SEATS[row * SEATS_PER_ROW + number - 1];
 
 // Where your eyes are when you sit in a seat, or stand in a row's lane.
-export const seatedEye = (seat) => arcPoint(arcRadius(seat.row, HINGE + 0.04), seat.s, rowFloor(seat.row) + EYE_SEATED);
+export const seatedEye = (seat) => arcPoint(
+  arcRadius(seat.row, HINGE + 0.04 + SEATED_VIEW_BACK),
+  seat.s,
+  rowFloor(seat.row) + EYE_SEATED + SEATED_VIEW_RISE,
+);
 export const laneEye = (row, s) =>
   arcPoint(arcRadius(row, row === PLATFORM ? 0.7 : LANE), s, rowFloor(row) + EYE_STANDING);
 
@@ -116,6 +122,6 @@ export const OVERVIEW_TARGET = new Vector3(0, 2.4, 9);
 
 // The best view: about two thirds back, in the middle (rows 6 to 8, seats 8 to 15).
 export const isBest = (seat) => seat.row >= 5 && seat.row <= 7 && seat.number >= 8 && seat.number <= 15;
-// Runtime occupants include the persistent test NPCs and current live viewers.
+// Runtime occupants include optional NPC test viewers and current live viewers.
 export const TAKEN = new Set();
 export const isTaken = (seat) => TAKEN.has(seat.index);

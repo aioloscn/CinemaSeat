@@ -12,6 +12,8 @@ contextBridge.exposeInMainWorld('cinemaDesktop', Object.freeze({
   savePlaybackState: (state) => ipcRenderer.send('cinema-playback:save', state),
   flushPlaybackState: (state) => ipcRenderer.send('cinema-playback:flush', state),
   signalVideoReady: () => ipcRenderer.send('cinema:video-ready'),
+  signalNativeScreenLighting: () => ipcRenderer.send('cinema:screen-light-native'),
+  requestScreenLightingFallback: () => ipcRenderer.send('cinema:screen-light-fallback'),
   publishSnapshot: (snapshot) => ipcRenderer.send('cinema:snapshot-publish', snapshot),
   getSnapshotStatus: () => ipcRenderer.invoke('cinema:snapshot-status'),
   syncAudience: () => ipcRenderer.invoke('cinema:audience-sync'),
@@ -32,12 +34,6 @@ contextBridge.exposeInMainWorld('cinemaDesktop', Object.freeze({
     const handler = (_event, key) => callback(String(key || ''));
     ipcRenderer.on('cinema:player-key', handler);
     return () => ipcRenderer.removeListener('cinema:player-key', handler);
-  },
-  on4DEffect: (callback) => {
-    if (typeof callback !== 'function') return () => {};
-    const handler = (_event, effect) => callback(String(effect || ''));
-    ipcRenderer.on('cinema:4d-effect', handler);
-    return () => ipcRenderer.removeListener('cinema:4d-effect', handler);
   },
   onToggleCurtain: (callback) => {
     if (typeof callback !== 'function') return () => {};

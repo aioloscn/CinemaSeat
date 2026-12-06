@@ -1,6 +1,5 @@
 import * as THREE from 'three/webgpu';
 import { pass } from 'three/tsl';
-import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import {
   SCREEN,
   ROOM,
@@ -13,8 +12,6 @@ import { buildRoom } from './room.js';
 import { Seats } from './seats.js';
 import { Film } from './film.js';
 import { Rig } from './rig.js';
-import { Effects } from './effects.js';
-import { CueTrack } from './cues.js';
 import { CinemaAudio } from './audio.js';
 import { SeatPreview } from './preview.js';
 import { SeatMap } from './map.js';
@@ -39,7 +36,6 @@ const dom = {
   qualityControl: $('.quality-control'),
   quality: $('.dock__quality'),
   qualityMenu: $('.quality-menu'),
-  fx: $('.dock__fx'),
   sound: $('.dock__sound'),
   volumeControl: $('.volume-control'),
   volumePopover: $('.volume-popover'),
@@ -81,7 +77,6 @@ function progress(value, duration = 0.45) {
   });
 }
 
-const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 // Where the seat map is a sheet over the view (css/base.css).
 const sheetLayout = window.matchMedia('(max-width: 900px), (max-height: 720px)');
 const seatName = (seat) => `${ROW_NUMBERS[seat.row]}排${seat.number}座`;
@@ -89,8 +84,10 @@ const seatName = (seat) => `${ROW_NUMBERS[seat.row]}排${seat.number}座`;
 async function start() {
   // three.js and the demo's code have loaded.
   progress(30);
-  const renderer = new THREE.WebGPURenderer({ antialias: true });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
+  // The room is a broad light stage behind the video. Keep its GPU cost secondary and let
+  // the CSS3D WebView retain the video's full native resolution.
+  const renderer = new THREE.WebGPURenderer({ antialias: false });
+  renderer.setPixelRatio(1);
   renderer.toneMapping = THREE.NeutralToneMapping;
   await renderer.init();
   dom.theater.append(renderer.domElement);
@@ -111,25 +108,14 @@ async function start() {
   const seats = new Seats();
   const audience = new Audience({
     getExcludedSeatIndices: () => (rig?.seat ? [rig.seat.index] : []),
+    getViewerSeat: () => rig?.seat || null,
     onSeatChange: ({ seat, occupied }) => {
       seats.setFolded(seat.index, !occupied, { duration: occupied ? 0.38 : 0.5 });
       map?.setTaken(seat.index, occupied);
       if (hovered === seat.index) setHovered(null);
     },
   });
-  const effects = new Effects();
   scene.add(room, seats.group, audience.group);
-
-  // Keep 4D particles above the CSS3D video surface without covering the room.
-  const effectsRenderer = new THREE.WebGPURenderer({ antialias: true, alpha: true });
-  effectsRenderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
-  effectsRenderer.toneMapping = THREE.NeutralToneMapping;
-  effectsRenderer.setClearColor(0x000000, 0);
-  await effectsRenderer.init();
-  effectsRenderer.domElement.className = 'cinema-effects-layer';
-  dom.theater.append(effectsRenderer.domElement);
-  const effectsScene = new THREE.Scene();
-  effectsScene.add(effects.group);
 
   const cssRenderer = new CSS3DRenderer();
   cssRenderer.domElement.className = 'css3d-layer';
@@ -189,14 +175,19 @@ async function start() {
   progress(72);
 
   rig = new Rig(camera, { fade: dom.fade });
-  const cues = new CueTrack(effects, rig);
   const audio = new CinemaAudio(dom.video);
   const preview = new SeatPreview(renderer, scene, dom.previewWindow);
 
-  // Bloom for the glowing parts, then the seat preview drawn into its window.
+  // The preview overlay is only needed while a seat preview is visible. During normal
+  // playback the scene is rendered directly, avoiding an extra full-screen pass.
   const pipeline = new THREE.RenderPipeline(renderer);
   const color = pass(scene, camera).getTextureNode('output');
-  pipeline.outputNode = preview.composite(color.add(bloom(color, 0.4, 0.5, 0.9)));
+  pipeline.outputNode = preview.composite(color);
+  const renderDebug = {
+    cssUpdates: 0,
+    previewPipelineWarmed: false,
+  };
+  window.cinemaRenderDebug = renderDebug;
 
   function resize() {
     const width = window.innerWidth;
@@ -207,7 +198,6 @@ async function start() {
     camera.fov = THREE.MathUtils.clamp(THREE.MathUtils.radToDeg(vertical), 38, 78);
     camera.updateProjectionMatrix();
     renderer.setSize(width, height);
-    effectsRenderer.setSize(width, height);
     cssRenderer.setSize(width, height);
   }
   resize();
@@ -215,7 +205,9 @@ async function start() {
 
   // Compile the shaders before the first frame, so it doesn't stall.
   await renderer.compileAsync(scene, camera);
-  await effectsRenderer.compileAsync(effectsScene, camera);
+  // The preview composite uses a separate full-screen shader; warm it once behind the loader.
+  pipeline.render();
+  renderDebug.previewPipelineWarmed = true;
   await document.fonts.ready;
   progress(92);
 
@@ -362,6 +354,7 @@ async function start() {
     snapshot: () => audience.snapshot(),
     labels: () => audience.labels(),
     npcState: () => audience.npcState(),
+    toggleNpcs: () => audience.toggleNpcs(),
     labelState: () => audience.labelState(),
     bubbleState: () => audience.bubbleState(),
     bubbles: () => audience.bubbles(),
@@ -457,14 +450,27 @@ async function start() {
 
   let pendingLightFrame = null;
   let decodingLightFrame = false;
+  let nativeScreenLightSignaled = false;
+  let screenLightingFallbackRequested = false;
   const screenLightingStats = {
     enabled: Boolean(window.cinemaDesktop?.isElectron),
     frameCount: 0,
     appliedFrameCount: 0,
     lastObservedAtMs: 0,
     average: [0, 0, 0],
+    mode: 'none',
   };
   window.cinemaScreenLightingStats = screenLightingStats;
+
+  const markScreenLightApplied = () => {
+    screenLightingStats.appliedFrameCount += 1;
+    screenLightingStats.enabled = true;
+    screenLightingStats.average = [
+      filmAverage.value.x,
+      filmAverage.value.y,
+      filmAverage.value.z,
+    ];
+  };
 
   async function consumeScreenLightFrames() {
     if (decodingLightFrame) return;
@@ -478,17 +484,40 @@ async function start() {
         await image.decode();
         if (bilibiliPlayer) {
           film.sample(image);
-          screenLightingStats.appliedFrameCount += 1;
-          screenLightingStats.average = [
-            filmAverage.value.x,
-            filmAverage.value.y,
-            filmAverage.value.z,
-          ];
+          markScreenLightApplied();
         }
       } catch {}
     }
     decodingLightFrame = false;
   }
+
+  const requestScreenLightingFallback = () => {
+    if (screenLightingFallbackRequested) return;
+    screenLightingFallbackRequested = true;
+    screenLightingStats.mode = 'capture-fallback';
+    window.cinemaDesktop?.requestScreenLightingFallback?.();
+  };
+
+  const applyGuestScreenLight = (payload) => {
+    if (!payload || payload.enabled === false) {
+      if (payload?.error) {
+        nativeScreenLightSignaled = false;
+        requestScreenLightingFallback();
+      }
+      return;
+    }
+    if (!Array.isArray(payload.cells)) return;
+    screenLightingStats.frameCount += 1;
+    screenLightingStats.lastObservedAtMs = Number(payload.observedAtMs) || Date.now();
+    screenLightingStats.mode = 'guest-video';
+    if (!film.applyExternalCells(payload.cells)) return;
+    markScreenLightApplied();
+    screenLightingFallbackRequested = false;
+    if (!nativeScreenLightSignaled) {
+      nativeScreenLightSignaled = true;
+      window.cinemaDesktop?.signalNativeScreenLighting?.();
+    }
+  };
 
   window.cinemaDesktop?.onScreenLightFrame?.((payload) => {
     if (!payload || payload.enabled === false) {
@@ -496,57 +525,16 @@ async function start() {
       if (bilibiliPlayer) film.clearExternalLight();
       return;
     }
+    if (Array.isArray(payload.cells)) {
+      applyGuestScreenLight(payload);
+      return;
+    }
     screenLightingStats.frameCount += 1;
-    screenLightingStats.enabled = true;
     screenLightingStats.lastObservedAtMs = Number(payload.observedAtMs) || Date.now();
+    screenLightingStats.mode = 'capture-fallback';
     pendingLightFrame = payload.image;
     void consumeScreenLightFrames();
   });
-
-  const setFx = (on) => {
-    effects.enabled = on;
-    dom.fx.setAttribute('aria-pressed', on);
-  };
-  setFx(!reducedMotion);
-  dom.fx.addEventListener('click', () => {
-    setFx(!effects.enabled);
-    toast(effects.enabled ? '4D effects on' : '4D effects off');
-  });
-  const effect4DStats = { last: null, count: 0 };
-  window.cinema4DStats = effect4DStats;
-  const trigger4D = (key) => {
-    if (!effects.enabled) {
-      toast('4D 已关闭');
-      return false;
-    }
-    const labels = {
-      1: '雾气',
-      2: '下雨',
-      3: '烟雾',
-      4: '火星',
-      5: '闪灯',
-      6: '震椅',
-    };
-    if (!labels[key]) return false;
-    if (key === '1') effects.pulse('fog', { duration: 5, intensity: 1 });
-    if (key === '2') effects.pulse('rain', { duration: 5, intensity: 1 });
-    if (key === '3') effects.pulse('smoke', { duration: 5, intensity: 1 });
-    if (key === '4') {
-      effects.pulse('embers', { duration: 5, intensity: 0.9 });
-      effects.burst(camera, { speed: 7, spread: 1.6 });
-    }
-    if (key === '5') effects.flash([0.9, 0.95, 1], 1);
-    if (key === '6') {
-      rig.jolt(0.9);
-      effects.pulse('rumble', { duration: 2.5, intensity: 0.8 });
-    }
-    effect4DStats.last = key;
-    effect4DStats.count += 1;
-    toast(`4D：${labels[key]}`);
-    return true;
-  };
-  window.cinemaTrigger4D = trigger4D;
-  window.cinemaDesktop?.on4DEffect?.(trigger4D);
 
   const formatTime = (value) => {
     const seconds = Math.max(0, Math.floor(Number(value) || 0));
@@ -607,17 +595,34 @@ async function start() {
   };
 
   let scrubbingProgress = false;
+  const progressView = { value: '', max: '', current: '', duration: '' };
   const renderProgress = () => {
     const timeline = playbackTimeline();
     const relative = Math.max(0, Math.min(timeline.duration, timeline.current - timeline.start));
-    if (!scrubbingProgress) dom.progress.value = String(relative);
-    dom.progress.max = String(Math.max(timeline.duration, 0.001));
-    dom.progress.style.setProperty(
-      '--player-progress',
-      `${timeline.duration ? relative / timeline.duration * 100 : 0}%`,
-    );
-    dom.progressCurrent.textContent = formatTime(relative);
-    dom.progressDuration.textContent = formatTime(timeline.duration);
+    const value = String(relative);
+    const max = String(Math.max(timeline.duration, 0.001));
+    const current = formatTime(relative);
+    const duration = formatTime(timeline.duration);
+    if (!scrubbingProgress && value !== progressView.value) {
+      dom.progress.value = value;
+      progressView.value = value;
+      dom.progress.style.setProperty(
+        '--player-progress',
+        `${timeline.duration ? relative / timeline.duration * 100 : 0}%`,
+      );
+    }
+    if (max !== progressView.max) {
+      dom.progress.max = max;
+      progressView.max = max;
+    }
+    if (current !== progressView.current) {
+      dom.progressCurrent.textContent = current;
+      progressView.current = current;
+    }
+    if (duration !== progressView.duration) {
+      dom.progressDuration.textContent = duration;
+      progressView.duration = duration;
+    }
   };
 
   dom.progress.addEventListener('pointerdown', () => {
@@ -894,11 +899,19 @@ async function start() {
   });
 
   let adjustingVolume = false;
+  let volumeClickOpened = false;
+  let manualVolumeZero = false;
+  let lastAudibleVolume = 1;
+  const MANUAL_ZERO_RESTORE_VOLUME = 0.65;
   const syncSoundButton = (muted, volume = 1) => {
-    const silent = Boolean(muted) || Number(volume) <= 0;
-    if (!adjustingVolume) dom.volumeSlider.value = String(Math.round(Number(volume) * 100));
+    const numericVolume = Math.max(0, Math.min(1, Number(volume) || 0));
+    const silent = Boolean(muted) || numericVolume <= 0;
+    if (numericVolume > 0) lastAudibleVolume = numericVolume;
+    if (!adjustingVolume) {
+      dom.volumeSlider.value = String(silent ? 0 : Math.round(numericVolume * 100));
+    }
     dom.sound.setAttribute('aria-pressed', String(silent));
-    dom.sound.setAttribute('aria-label', silent ? '音量（静音）' : '音量');
+    dom.sound.setAttribute('aria-label', silent ? '音量（静音，点击恢复）' : '音量');
   };
 
   let volumeHideTimer = 0;
@@ -906,6 +919,7 @@ async function start() {
   const hideVolumeNow = () => {
     clearTimeout(volumeHideTimer);
     clearTimeout(volumeDismissTimer);
+    volumeClickOpened = false;
     dom.volumePopover.hidden = true;
     dom.sound.setAttribute('aria-expanded', 'false');
   };
@@ -925,7 +939,39 @@ async function start() {
     clearTimeout(volumeDismissTimer);
     volumeHideTimer = setTimeout(hideVolumeNow, 120);
   };
-  dom.sound.addEventListener('click', showVolume);
+  dom.sound.addEventListener('click', () => {
+    if (!volumeClickOpened) {
+      volumeClickOpened = true;
+      showVolume();
+      return;
+    }
+    const state = bilibiliPlayer?.state;
+    const currentVolume = Math.max(0, Math.min(1, Number(state?.volume ?? dom.video.volume) || 0));
+    const silent = Boolean(state?.muted ?? dom.video.muted) || currentVolume <= 0;
+    if (silent) {
+      const restoredVolume = manualVolumeZero || currentVolume <= 0
+        ? MANUAL_ZERO_RESTORE_VOLUME
+        : lastAudibleVolume > 0 ? lastAudibleVolume : 1;
+      if (bilibiliPlayer) {
+        if (Number(state?.volume) <= 0) bilibiliPlayer.setVolume(restoredVolume);
+        else bilibiliPlayer.setMuted(false);
+      } else {
+        dom.video.volume = restoredVolume;
+        dom.video.muted = false;
+        audio.setMuted(false);
+      }
+      syncSoundButton(false, restoredVolume);
+      manualVolumeZero = false;
+    } else {
+      if (bilibiliPlayer) bilibiliPlayer.setMuted(true);
+      else {
+        dom.video.muted = true;
+        audio.setMuted(true);
+      }
+      syncSoundButton(true, currentVolume);
+    }
+    showVolume();
+  });
   dom.volumeControl.addEventListener('pointerenter', () => {
     clearTimeout(volumeHideTimer);
     clearTimeout(volumeDismissTimer);
@@ -943,6 +989,8 @@ async function start() {
   });
   dom.volumeSlider.addEventListener('input', () => {
     const volume = Math.max(0, Math.min(1, Number(dom.volumeSlider.value) / 100));
+    manualVolumeZero = volume <= 0;
+    if (volume > 0) lastAudibleVolume = volume;
     syncSoundButton(volume <= 0, volume);
     if (bilibiliPlayer) bilibiliPlayer.setVolume(volume);
     else {
@@ -953,6 +1001,11 @@ async function start() {
   });
 
   window.cinemaDesktop?.onPlayerKey?.((key) => {
+    if (key === 'ToggleNpcs') {
+      const enabled = audience.toggleNpcs();
+      toast(enabled ? 'NPC 测试观众已开启' : 'NPC 测试观众已关闭');
+      return;
+    }
     if (key === 'Space') {
       void togglePlay();
       return;
@@ -1054,6 +1107,7 @@ async function start() {
       configUrl: './videos.json',
       onStateChange: applyExternalPlayerState,
       onEdge: handleBilibiliEdge,
+      onScreenLight: applyGuestScreenLight,
     });
     bilibiliPlayer = player;
     try {
@@ -1150,20 +1204,70 @@ async function start() {
   const listenerUp = [0, 0, 0];
   const listenerForwardVector = new THREE.Vector3();
   const listenerUpVector = new THREE.Vector3();
+  const cssView = {
+    valid: false,
+    x: 0,
+    y: 0,
+    z: 0,
+    qx: 0,
+    qy: 0,
+    qz: 0,
+    qw: 1,
+    fov: 0,
+    width: 0,
+    height: 0,
+  };
+  const cssViewChanged = () => {
+    const p = camera.position;
+    const q = camera.quaternion;
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+    const changed = !cssView.valid
+      || Math.abs(cssView.x - p.x) > 0.00001
+      || Math.abs(cssView.y - p.y) > 0.00001
+      || Math.abs(cssView.z - p.z) > 0.00001
+      || Math.abs(cssView.qx - q.x) > 0.00001
+      || Math.abs(cssView.qy - q.y) > 0.00001
+      || Math.abs(cssView.qz - q.z) > 0.00001
+      || Math.abs(cssView.qw - q.w) > 0.00001
+      || Math.abs(cssView.fov - camera.fov) > 0.00001
+      || cssView.width !== width
+      || cssView.height !== height;
+    if (!changed) return false;
+    cssView.valid = true;
+    cssView.x = p.x;
+    cssView.y = p.y;
+    cssView.z = p.z;
+    cssView.qx = q.x;
+    cssView.qy = q.y;
+    cssView.qz = q.z;
+    cssView.qw = q.w;
+    cssView.fov = camera.fov;
+    cssView.width = width;
+    cssView.height = height;
+    return true;
+  };
+  const ambientFrameMs = 1000 / 20;
+  const activeFrameMs = 1000 / 60;
+  let lastRenderedAt = -Infinity;
+  let lastProgressAt = -Infinity;
   let first = true;
   renderer.setAnimationLoop((now) => {
+    if (document.hidden && !first) return;
+    const previewActive = Boolean(preview.seat && preview.opacity.value > 0.001);
+    const activeMotion = rig.busy
+      || rig.drag.active
+      || Math.abs(rig.drag.vYaw) > 0.001
+      || Math.abs(rig.drag.vPitch) > 0.001
+      || previewActive;
+    const frameMs = activeMotion ? activeFrameMs : ambientFrameMs;
+    if (!first && now - lastRenderedAt < frameMs) return;
+    lastRenderedAt = now;
     timer.update(now);
     const dt = Math.min(timer.getDelta(), 0.1);
-    const time = timer.getElapsed();
 
     film.update(dt);
     seats.update(dt);
-    cues.update(
-      bilibiliPlayer ? 0 : dom.video.currentTime,
-      bilibiliPlayer ? false : film.playing,
-      camera,
-    );
-    effects.update(dt, time, rig);
     rig.update(dt);
     audience.update(dt, camera);
     houseLightStats.value = houseDim.value;
@@ -1179,9 +1283,13 @@ async function start() {
       );
     }
     if (!bilibiliPlayer) audio.update(camera);
-    renderProgress();
+    if (now - lastProgressAt >= 250) {
+      lastProgressAt = now;
+      renderProgress();
+    }
 
-    // The view moves a little with the head turn, so check what's under the mouse every frame.
+    // The view moves a little with the head turn, so keep the pointer pick in sync with the
+    // room's deliberately low ambient frame rate.
     if (rig.pointer.active && press.id === null && !rig.busy) setHovered(pickAt(hoverAt.x, hoverAt.y));
     if (hovered !== null) {
       const seat = SEATS[hovered];
@@ -1189,11 +1297,17 @@ async function start() {
       dom.label.style.transform = `translate(${(labelPoint.x * 0.5 + 0.5) * window.innerWidth}px, ${(-labelPoint.y * 0.5 + 0.5) * window.innerHeight}px)`;
     }
 
-    preview.layout();
-    preview.render();
-    pipeline.render();
-    cssRenderer.render(cssScene, camera);
-    effectsRenderer.render(effectsScene, camera);
+    if (previewActive) {
+      preview.layout();
+      preview.render();
+      pipeline.render();
+    } else {
+      renderer.render(scene, camera);
+    }
+    if (cssViewChanged()) {
+      cssRenderer.render(cssScene, camera);
+      renderDebug.cssUpdates += 1;
+    }
 
     if (first) {
       first = false;

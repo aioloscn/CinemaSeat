@@ -30,12 +30,9 @@ function obstacleAt(z) {
   return rowFloor(Math.min(row, ROWS)) + 1.12;
 }
 
-// Smooth pseudo-random wobble for the seat rumble.
-const wobble = (t, seed) => Math.sin(t * 17.3 + seed) * 0.6 + Math.sin(t * 31.7 + seed * 2.1) * 0.4;
-
 // The camera is you: up under the projection booth, or in a seat. Moving between the two
 // is one smooth flight with your eyes on the screen. On top of that: a head turn that follows
-// the pointer, a look-around you drag (or tilt, on phones), and the 4D seat effects.
+// the pointer and a look-around you drag (or tilt, on phones).
 export class Rig {
   constructor(camera, { fade }) {
     this.camera = camera;
@@ -49,7 +46,6 @@ export class Rig {
     this.parallax = { yaw: 0, pitch: 0 };
     this.drag = { yaw: 0, pitch: 0, vYaw: 0, vPitch: 0, active: false, idle: 0 };
     this.tilt = { yaw: 0, pitch: 0 };
-    this.shake = { rumble: 0, sway: 0, jolt: 0, time: 0 };
   }
 
   get reduced() {
@@ -156,11 +152,6 @@ export class Rig {
       .to(this.fade, { opacity: 0, duration: 0.35, ease: 'power1.out' });
   }
 
-  // 4D: a sudden knock (gunshots, explosions).
-  jolt(amount) {
-    if (!this.reduced) this.shake.jolt = Math.min(1.5, this.shake.jolt + amount);
-  }
-
   update(dt) {
     // Head turn towards the pointer, once seated (not in the overview, where you aim at seats,
     // not on touch screens, and not with reduced motion).
@@ -184,27 +175,16 @@ export class Rig {
       }
     }
 
-    // 4D seat effects: a rumble, a slow sway in the wind, and jolts that die away.
-    const shake = this.shake;
-    shake.time += dt;
-    shake.jolt *= Math.exp(-dt * 7);
-    const quiet = this.reduced ? 0 : 1;
-    const rumble = (shake.rumble + shake.jolt) * quiet;
-    const sway = shake.sway * quiet;
-
     const baseYaw = Math.atan2(-this.direction.x, -this.direction.z);
     const basePitch = Math.asin(THREE.MathUtils.clamp(this.direction.y, -1, 1));
-    const yaw = baseYaw + this.parallax.yaw + this.drag.yaw + this.tilt.yaw
-      + wobble(shake.time, 1) * 0.006 * rumble + Math.sin(shake.time * 1.7) * 0.012 * sway;
+    const yaw = baseYaw + this.parallax.yaw + this.drag.yaw + this.tilt.yaw;
     const pitch = THREE.MathUtils.clamp(
-      basePitch + this.parallax.pitch + this.drag.pitch + this.tilt.pitch + wobble(shake.time, 4) * 0.005 * rumble,
+      basePitch + this.parallax.pitch + this.drag.pitch + this.tilt.pitch,
       -1.3,
-      1.3
+      1.3,
     );
-    const roll = wobble(shake.time, 7) * 0.004 * rumble + Math.sin(shake.time * 1.3 + 1) * 0.008 * sway;
 
     this.camera.position.copy(this.position);
-    this.camera.position.y += wobble(shake.time, 9) * 0.012 * rumble - shake.jolt * 0.02 * quiet;
-    this.camera.quaternion.setFromEuler(new THREE.Euler(pitch, yaw, roll, 'YXZ'));
+    this.camera.quaternion.setFromEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
   }
 }

@@ -27,8 +27,11 @@ const BUBBLE_BACKGROUND_ALPHA = 0.6;
 const LABEL_TEXT_COLOR = '#d8d8d8';
 const LABEL_FONT_PX = 34;
 const LABEL_CANVAS_HEIGHT = 64;
-const LABEL_MAX_SCREEN_FONT_PX = 20;
-const LABEL_FAR_SCALE = 0.84;
+const LABEL_FIRST_ROW_SCREEN_FONT_PX = 12;
+const LABEL_LAST_ROW_SCREEN_FONT_PX = 26;
+const LABEL_HEAD_GAP = 0.05;
+const LABEL_ROW_LIFT = 0.008;
+const LABEL_CHANGE_RATE = 7;
 const NPCS_PER_ROW = 8;
 const FULL_NPC_ROWS = 8;
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -49,6 +52,11 @@ const HAIR = [
 ];
 
 const pick = (list) => list[Math.floor(Math.random() * list.length)];
+const labelScreenFontPx = (row) => THREE.MathUtils.lerp(
+  LABEL_FIRST_ROW_SCREEN_FONT_PX,
+  LABEL_LAST_ROW_SCREEN_FONT_PX,
+  ROWS > 1 ? row / (ROWS - 1) : 0,
+);
 
 function materialFor(palette) {
   const material = new THREE.MeshBasicNodeMaterial();
@@ -209,19 +217,42 @@ export class Audience {
   constructor({
     onSeatChange = () => {},
     getExcludedSeatIndices = () => [],
+    getViewerSeat = () => null,
     random = Math.random,
   } = {}) {
     this.group = new THREE.Group();
     this.people = new Map();
+    this.npcsEnabled = false;
     this.waiting = new Map();
     this.pendingBubbles = new Map();
     this.ephemeralCounter = 0;
     this.onSeatChange = onSeatChange;
     this.getExcludedSeatIndices = getExcludedSeatIndices;
+    this.getViewerSeat = getViewerSeat;
     this.random = random;
     this.nextShift = 2;
     this.nextBubbleSweep = 0;
+    this.labelsDirty = true;
+    this.labelUpdateHold = 0;
+    this.labelUpdateCount = 0;
+    this.cameraView = {
+      valid: false,
+      x: 0,
+      y: 0,
+      z: 0,
+      qx: 0,
+      qy: 0,
+      qz: 0,
+      qw: 1,
+      fov: 0,
+      width: 0,
+      height: 0,
+    };
     this.labelWorldPosition = new THREE.Vector3();
+    this.headWorldPosition = new THREE.Vector3();
+    this.headCameraPosition = new THREE.Vector3();
+    this.labelCameraPosition = new THREE.Vector3();
+    this.cameraRightVector = new THREE.Vector3();
 
     this.bodyGeometry = new RoundedBoxGeometry(0.44, 0.52, 0.26, 3, 0.11);
     this.bodyGeometry.translate(0, 0.74, 0);
@@ -229,7 +260,6 @@ export class Audience {
     this.headGeometry.scale(0.86, 1.05, 1);
     this.clothesMaterials = CLOTHES.map((palette) => materialFor(palette));
     this.hairMaterials = HAIR.map((palette) => materialFor(palette));
-    this.#seedNpcs();
   }
 
   enter(viewer, { excluded = this.getExcludedSeatIndices() } = {}) {
@@ -324,6 +354,7 @@ export class Audience {
     const rowCounts = Array.from({ length: ROWS }, (_, row) =>
       npcs.filter((person) => person.seat.row === row).length);
     return {
+      enabled: this.npcsEnabled,
       count: npcs.length,
       rows: [...new Set(npcs.map((person) => person.seat.row))].sort((left, right) => left - right),
       rowCounts,
@@ -331,16 +362,55 @@ export class Audience {
     };
   }
 
+  setNpcsEnabled(enabled) {
+    const next = Boolean(enabled);
+    if (next === this.npcsEnabled) return this.npcsEnabled;
+    this.npcsEnabled = next;
+    if (next) {
+      this.#seedNpcs();
+    } else {
+      for (const [key, person] of [...this.people]) {
+        if (person.npc) this.#remove(key, false);
+      }
+      this.#fillWaiting();
+    }
+    return this.npcsEnabled;
+  }
+
+  toggleNpcs() {
+    return this.setNpcsEnabled(!this.npcsEnabled);
+  }
+
   labelState() {
-    const labels = [...this.people.values()].map((person) => person.label);
+    const people = [...this.people.values()];
+    const labels = people.map((person) => person.label);
     const sizes = labels
       .map((label) => Number(label.userData.screenFontPx))
       .filter(Number.isFinite);
+    const viewerSeat = this.getViewerSeat?.();
+    const previousRow = viewerSeat ? viewerSeat.row - 1 : null;
     return {
       maxScreenFontPx: sizes.length ? Math.max(...sizes) : 0,
       minScreenFontPx: sizes.length ? Math.min(...sizes) : 0,
-      depthTest: labels.every((label) => label.material.depthTest),
+      depthTestCount: labels.filter((label) => label.material.depthTest).length,
+      previousRowOccludedCount: people.filter((person) => (
+        person.seat.row === previousRow && person.label.material.depthTest
+      )).length,
+      previousRowVisibleCount: people.filter((person) => (
+        person.seat.row === previousRow && !person.label.material.depthTest
+      )).length,
+      maxPreviousRowHorizontalErrorPx: Math.max(
+        0,
+        ...people
+          .filter((person) => person.seat.row === previousRow)
+          .map((person) => Number(person.label.userData.horizontalErrorPx) || 0),
+      ),
+      viewerRow: viewerSeat?.row ?? null,
+      allSizesMatchRows: people.every((person) => (
+        Math.abs(person.label.userData.screenFontPx - labelScreenFontPx(person.seat.row)) < 0.01
+      )),
       color: labels[0]?.userData.textColor ?? null,
+      updateCount: this.labelUpdateCount,
     };
   }
 
@@ -429,7 +499,7 @@ export class Audience {
 
   #seedNpcs() {
     for (let row = 0; row < ROWS; row++) {
-      const pool = SEATS.filter((seat) => seat.row === row);
+      const pool = SEATS.filter((seat) => seat.row === row && !TAKEN.has(seat.index));
       const count = row < FULL_NPC_ROWS ? pool.length : Math.min(NPCS_PER_ROW, pool.length);
       for (let index = 0; index < count; index++) {
         const seatIndex = Math.floor(this.random() * pool.length);
@@ -464,14 +534,19 @@ export class Audience {
     const torsoHeight = 0;
     body.position.set(0, torsoHeight, 0);
     const head = new THREE.Mesh(this.headGeometry, pick(this.hairMaterials));
-    const headY = HEAD_TOP * height - 0.105;
+    const headCenterY = HEAD_TOP * height - 0.105;
     const turn = (Math.random() - 0.5) * 0.3;
     const tilt = (Math.random() - 0.5) * 0.12;
-    head.position.set(0, headY, -0.02);
+    head.position.set(0, headCenterY, -0.02);
     head.rotation.set(tilt, turn, 0, 'YXZ');
-    const label = createLabelSprite(viewer, HEAD_TOP * height + 0.02);
+    const headY = HEAD_TOP * height;
+    const labelY = headY + LABEL_HEAD_GAP + seat.row * LABEL_ROW_LIFT;
+    const label = createLabelSprite(viewer, labelY);
+    label.userData.headY = headY;
+    label.userData.headCenterY = headCenterY;
     root.add(body, head, label);
     this.group.add(root);
+    this.#markLabelsDirty(0.5);
     return {
       key, viewer, seat, root, body, head, label, height, width, turn, tilt,
       bubble: null, bubbleExpiresAt: 0, bubbleShowTimer: null,
@@ -514,6 +589,7 @@ export class Audience {
     person.bubble = bubble;
     person.bubbleExpiresAt = Date.now() + durationMs;
     person.root.add(bubble);
+    this.#markLabelsDirty(0.35);
   }
 
   #showBubbleSoon(person, content, delayMs) {
@@ -566,23 +642,104 @@ export class Audience {
     }
   }
 
-  #updateLabels(camera) {
+  #markLabelsDirty(holdSeconds = 0.35) {
+    this.labelsDirty = true;
+    this.labelUpdateHold = Math.max(this.labelUpdateHold, holdSeconds);
+  }
+
+  #cameraViewChanged(camera) {
+    const view = this.cameraView;
+    const p = camera.position;
+    const q = camera.quaternion;
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+    const changed = !view.valid
+      || Math.abs(view.x - p.x) > 0.00001
+      || Math.abs(view.y - p.y) > 0.00001
+      || Math.abs(view.z - p.z) > 0.00001
+      || Math.abs(view.qx - q.x) > 0.00001
+      || Math.abs(view.qy - q.y) > 0.00001
+      || Math.abs(view.qz - q.z) > 0.00001
+      || Math.abs(view.qw - q.w) > 0.00001
+      || Math.abs(view.fov - camera.fov) > 0.00001
+      || view.width !== width
+      || view.height !== height;
+    if (!changed) return false;
+    view.valid = true;
+    view.x = p.x;
+    view.y = p.y;
+    view.z = p.z;
+    view.qx = q.x;
+    view.qy = q.y;
+    view.qz = q.z;
+    view.qw = q.w;
+    view.fov = camera.fov;
+    view.width = width;
+    view.height = height;
+    return true;
+  }
+
+  #updateLabels(camera, dt) {
+    const viewerSeat = this.getViewerSeat?.();
+    const previousRow = viewerSeat ? viewerSeat.row - 1 : null;
     const pixelsPerRadian = window.innerHeight
       / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) * 0.5));
-    const maxSpritePixels = LABEL_MAX_SCREEN_FONT_PX
-      * LABEL_CANVAS_HEIGHT / LABEL_FONT_PX;
     for (const person of this.people.values()) {
       person.label.getWorldPosition(this.labelWorldPosition);
       const distance = Math.max(0.8, camera.position.distanceTo(this.labelWorldPosition));
       const far = THREE.MathUtils.clamp((distance - 4) / 24, 0, 1);
-      const spritePixels = THREE.MathUtils.lerp(
-        maxSpritePixels,
-        maxSpritePixels * LABEL_FAR_SCALE,
-        far,
-      );
+      const currentScreenFontPx = labelScreenFontPx(person.seat.row);
+      const spritePixels = currentScreenFontPx * LABEL_CANVAS_HEIGHT / LABEL_FONT_PX;
       const angularHeight = spritePixels / pixelsPerRadian;
       const worldHeight = distance * angularHeight;
-      person.label.userData.screenFontPx = spritePixels * LABEL_FONT_PX / LABEL_CANVAS_HEIGHT;
+      const occludeBehindHead = person.seat.row === previousRow;
+      const rowAhead = viewerSeat ? Math.max(0, viewerSeat.row - person.seat.row) : null;
+      const normalY = person.label.userData.headY
+        + LABEL_HEAD_GAP
+        + (rowAhead ?? person.seat.row) * LABEL_ROW_LIFT;
+      person.label.position.y = occludeBehindHead
+        ? person.label.userData.headCenterY - worldHeight * 0.5
+        : normalY;
+      person.label.position.x = 0;
+      person.label.position.z = occludeBehindHead ? -0.13 : -0.02;
+      if (occludeBehindHead) {
+        person.head.getWorldPosition(this.headWorldPosition);
+        person.label.getWorldPosition(this.labelWorldPosition);
+        this.headCameraPosition.copy(this.headWorldPosition).applyMatrix4(camera.matrixWorldInverse);
+        this.labelCameraPosition.copy(this.labelWorldPosition).applyMatrix4(camera.matrixWorldInverse);
+        const headDepth = Math.max(0.001, -this.headCameraPosition.z);
+        const labelDepth = Math.max(0.001, -this.labelCameraPosition.z);
+        const targetCameraX = this.headCameraPosition.x * labelDepth / headDepth;
+        const correction = targetCameraX - this.labelCameraPosition.x;
+        this.cameraRightVector.set(1, 0, 0).applyQuaternion(camera.quaternion);
+        this.labelWorldPosition.addScaledVector(this.cameraRightVector, correction);
+        person.root.worldToLocal(this.labelWorldPosition);
+        person.label.position.copy(this.labelWorldPosition);
+        person.label.getWorldPosition(this.labelWorldPosition);
+        this.headCameraPosition.copy(this.headWorldPosition).project(camera);
+        this.labelCameraPosition.copy(this.labelWorldPosition).project(camera);
+        person.label.userData.horizontalErrorPx = Math.abs(
+          this.headCameraPosition.x - this.labelCameraPosition.x,
+        ) * window.innerWidth * 0.5;
+      } else {
+        person.label.userData.horizontalErrorPx = 0;
+      }
+      if (person.label.material.depthTest) {
+        person.label.material.depthTest = false;
+        person.label.material.needsUpdate = true;
+      }
+      const targetOpacity = occludeBehindHead
+        ? 0.9
+        : THREE.MathUtils.lerp(0.96, 0.74, far);
+      const previousOpacity = Number(person.label.material.opacity);
+      person.label.material.opacity = Number.isFinite(previousOpacity)
+        ? THREE.MathUtils.lerp(
+          previousOpacity,
+          targetOpacity,
+          1 - Math.exp(-Math.max(0, dt) * LABEL_CHANGE_RATE),
+        )
+        : targetOpacity;
+      person.label.userData.screenFontPx = currentScreenFontPx;
       person.label.scale.set(
         worldHeight * person.label.userData.aspect,
         worldHeight,
@@ -636,7 +793,15 @@ export class Audience {
       this.nextBubbleSweep = 0.35;
       this.#sweepBubbles(Date.now());
     }
-    if (camera) this.#updateLabels(camera);
+    if (camera) {
+      if (this.#cameraViewChanged(camera)) this.#markLabelsDirty(0.35);
+      this.labelUpdateHold = Math.max(0, this.labelUpdateHold - dt);
+      if (this.people.size && (this.labelsDirty || this.labelUpdateHold > 0)) {
+        this.#updateLabels(camera, dt);
+        this.labelsDirty = false;
+        this.labelUpdateCount += 1;
+      }
+    }
     if (reducedMotion.matches || !this.people.size) return;
     this.nextShift -= dt;
     if (this.nextShift > 0) return;

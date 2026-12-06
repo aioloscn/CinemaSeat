@@ -83,11 +83,18 @@ function findDefaultIndex(config, sources) {
 }
 
 export class BilibiliPlayer {
-  constructor({ mount, configUrl = DEFAULT_CONFIG_URL, onStateChange = null, onEdge = null }) {
+  constructor({
+    mount,
+    configUrl = DEFAULT_CONFIG_URL,
+    onStateChange = null,
+    onEdge = null,
+    onScreenLight = null,
+  }) {
     this.mount = mount;
     this.configUrl = configUrl;
     this.onStateChange = onStateChange;
     this.onEdge = onEdge;
+    this.onScreenLight = onScreenLight;
     this.webview = null;
     this.domReady = false;
     this.guestReady = false;
@@ -254,6 +261,14 @@ export class BilibiliPlayer {
 
   handleGuestEvent(payload) {
     if (!payload || typeof payload !== 'object') return;
+    if (payload.type === 'screen-light') {
+      this.onScreenLight?.(payload);
+      return;
+    }
+    if (payload.type === 'screen-light-error') {
+      this.onScreenLight?.({ enabled: false, error: payload.message || '视频采光不可用' });
+      return;
+    }
     if (payload.type === 'ready') {
       this.guestReady = true;
       this.guestReadyLatencyMs = this.loadStartedAt > 0

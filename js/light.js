@@ -4,7 +4,7 @@ import {
 } from 'three/tsl';
 import { SCREEN, screenPoint } from './layout.js';
 
-// Temporary comparison: the original 8x3 room-light grid.
+// The original 8x3 room-light grid.
 export const CELLS_X = 8;
 export const CELLS_Y = 3;
 export const CELLS = CELLS_X * CELLS_Y;

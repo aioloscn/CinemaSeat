@@ -16,7 +16,7 @@ A new take on the 2016 [Cinema Seat Preview Experiment](https://github.com/codro
 - An audience in the taken seats, lit by the film, plus an optional NPC test audience toggled with `Ctrl+N`. Nobody's head reaches a sightline to the screen, from any seat.
 - A preloader taken from the film's first shot: a battery charging from 2% as the demo loads.
 - Tilt your phone to look around.
-- A fixed bottom player with previous/next, play/pause, seek bar, B站 quality,
+- A fixed bottom player with previous/next, play/pause, seek bar, source-aware quality,
   volume and a playlist popover.
 
 ## Controls
@@ -52,9 +52,14 @@ npm start
 
 `npm start` 会创建或更新桌面 `Cinema Seat.lnk`，使用应用图标，然后启动播放器。
 `npm run shortcut` 同样会创建或更新快捷方式；`npm run dev` 只启动开发窗口。
+`npm run smoke:local` 会实际加载配置中的第一部本地视频并校验 1080P、起点播放和采光，
+截图写入 `%TEMP%\cinema-seat-local-smoke.png`。
 
 Video sources are read from `videos.json`. It supports flat B站 video entries and
 `items` lists with `page`, `start` and `end`, matching the existing B站 video catalog shape.
+Local MP4 collections use `"platform": "local"` and a filesystem `path` on each item.
+They are streamed by the local range server, skip the B站 login and quality flow, and report
+their native 1080P picture directly in the HUD.
 Editing and saving `videos.json` updates the running playlist without restarting playback.
 In a packaged build, place the editable file beside the application executable; if that
 location is not writable, the app falls back to its user-data directory.

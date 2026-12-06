@@ -665,7 +665,11 @@ async function start() {
     return bilibiliLoggedIn;
   };
   const syncQualityButton = () => {
-    const qn = Number(externalState?.decodedQuality || externalState?.quality);
+    const localSource = bilibiliPlayer?.currentSource?.platform === 'local';
+    const fixedQuality = localSource ? 80 : null;
+    const qn = localSource
+      ? fixedQuality
+      : Number(externalState?.decodedQuality || externalState?.quality);
     const requested = Number(externalState?.qualityRequested);
     const pending = externalState?.qualityStatus === 'pending';
     const label = qualityLabels.get(qn) || '--';
@@ -679,13 +683,17 @@ async function start() {
     dom.qualityMenu.querySelectorAll('[data-quality]').forEach((button) => {
       const itemQuality = Number(button.dataset.quality);
       const option = optionByQuality.get(itemQuality);
+      button.hidden = localSource && itemQuality !== fixedQuality;
       button.classList.toggle('is-active', itemQuality === qn);
-      const needsLogin = !bilibiliLoggedIn
+      const needsLogin = !localSource && !bilibiliLoggedIn
         && (Boolean(option?.loginRequired) || itemQuality >= 64);
-      const needsMember = Boolean(option?.memberRequired);
+      const needsMember = !localSource && Boolean(option?.memberRequired);
       button.classList.toggle('needs-login', needsLogin || needsMember);
       const badge = button.querySelector('.quality-login');
-      if (badge) badge.textContent = needsMember ? '大会员' : '登录';
+      if (badge) {
+        badge.textContent = needsMember ? '大会员' : '登录';
+        badge.hidden = !needsLogin && !needsMember;
+      }
     });
     const error = String(externalState?.qualityError || '');
     if (externalState?.qualityStatus === 'failed' && error && error !== lastQualityError) {
@@ -702,7 +710,9 @@ async function start() {
   dom.quality.addEventListener('click', () => {
     const open = dom.qualityMenu.hidden;
     if (open) {
-      void refreshBilibiliLoginStatus();
+      if (bilibiliPlayer?.currentSource?.platform !== 'local') {
+        void refreshBilibiliLoginStatus();
+      }
       bilibiliPlayer?.refreshQualityOptions();
       closePlaylist();
       dom.volumePopover.hidden = true;
@@ -715,6 +725,11 @@ async function start() {
     const button = event.target.closest('[data-quality]');
     if (!button) return;
     const qn = Number(button.dataset.quality);
+    const localSource = bilibiliPlayer?.currentSource?.platform === 'local';
+    if (localSource) {
+      closeQualityMenu();
+      return;
+    }
     await refreshBilibiliLoginStatus();
     const option = (externalState?.qualityOptions || [])
       .find((candidate) => Number(candidate.quality) === qn);

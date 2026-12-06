@@ -16,6 +16,49 @@ import {
   audienceViewerKey,
   pickRandomFreeSeat,
 } from '../js/audience-directory.js';
+import { expandSources } from '../js/player.js';
+
+test('video config expands local collections without changing Bilibili entries', () => {
+  const sources = expandSources({
+    sources: [
+      {
+        title: '本地剧集',
+        platform: 'local',
+        items: [
+          {
+            title: '第1集',
+            path: 'D:\\Videos\\第1集.mp4',
+            sort: 10000,
+            start: '0:02:00',
+            end: '0:45:20',
+          },
+          {
+            title: '第2集',
+            path: 'D:\\Videos\\第2集.mp4',
+            sort: 10001,
+            start: '0:02:00',
+            end: '0:45:20',
+          },
+        ],
+      },
+      {
+        title: 'B站视频',
+        url: 'https://www.bilibili.com/video/BV1TEST123',
+        sort: 10,
+      },
+    ],
+  });
+
+  assert.equal(sources[0].platform, 'bilibili');
+  assert.equal(sources[0].bvid, 'BV1TEST123');
+  assert.equal(sources[1].platform, 'local');
+  assert.equal(sources[1].collectionTitle, '本地剧集');
+  assert.equal(sources[1].title, '本地剧集 · 第1集');
+  assert.equal(sources[1].localPath, 'D:\\Videos\\第1集.mp4');
+  assert.equal(sources[1].startSeconds, 120);
+  assert.equal(sources[1].endSeconds, 2720);
+  assert.deepEqual(sources.slice(1).map((source) => source.sort), [10000, 10001]);
+});
 
 test('audience labels use usernames and stable platform identities', () => {
   assert.equal(audienceDisplayName({ platform: 'douyin', username: '小夏' }), '小夏');

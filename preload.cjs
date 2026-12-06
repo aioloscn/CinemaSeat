@@ -14,6 +14,8 @@ const SPEAKER_POSITIONS = [
 ];
 
 let config = {
+  platform: 'bilibili',
+  mediaUrl: '',
   autoplay: false,
   startSeconds: 0,
   endSeconds: null,
@@ -341,6 +343,22 @@ function activeEnd() {
   return configured === null ? finiteTime(video?.duration) : configured;
 }
 
+function qualityLabel(qn) {
+  return { 16: '360P', 32: '480P', 64: '720P', 80: '1080P' }[Number(qn)] || '--';
+}
+
+function localQuality() {
+  return qualityFromResolution() || normalizeQuality(config.preferredQuality) || 80;
+}
+
+function currentQualityOptions() {
+  if (config.platform === 'local') {
+    const quality = localQuality();
+    return [{ quality, label: qualityLabel(quality), local: true }];
+  }
+  return qualityOptionsState.map((option) => ({ ...option }));
+}
+
 function normalizeQuality(qn) {
   const value = Number(qn);
   return [16, 32, 64, 80].includes(value) ? value : null;
@@ -356,6 +374,37 @@ function qualityFromResolution() {
   return null;
 }
 
+function configureLocalVideo() {
+  if (config.platform !== 'local' || !config.mediaUrl) return false;
+  let next = video;
+  if (!next) {
+    next = document.createElement('video');
+    next.id = 'cinema-local-video';
+    next.playsInline = true;
+    next.preload = 'metadata';
+    document.body.replaceChildren(next);
+    attachVideo(next);
+  }
+  const nextUrl = new URL(config.mediaUrl, location.href).href;
+  if (next.src === nextUrl) return true;
+  try {
+    next.pause();
+  } catch {}
+  videoReadyAnnounced = false;
+  startApplied = false;
+  advanced = false;
+  manualSeeked = false;
+  qualityRequested = false;
+  qualityOptionsState = [];
+  clearTimeout(qualityTimer);
+  clearTimeout(videoReadyTimer);
+  lastLightSampleAt = 0;
+  screenLightErrorReported = false;
+  next.src = nextUrl;
+  next.load();
+  return true;
+}
+
 function findQualityItem(qn) {
   const root = document.querySelector('.bpx-player-ctrl-quality');
   if (!root) return null;
@@ -363,6 +412,7 @@ function findQualityItem(qn) {
 }
 
 function requestQuality(qn) {
+  if (config.platform === 'local') return Number(qn) === localQuality();
   if (!document.querySelector('.bpx-player-ctrl-quality')) return false;
   if (currentQuality() === Number(qn) && qualityFromResolution() === Number(qn)) {
     send('quality-requested', { qn: Number(qn) });
@@ -387,7 +437,7 @@ function requestQuality(qn) {
 
 function scheduleQuality(attempt = 0) {
   clearTimeout(qualityTimer);
-  if (!config.requestQuality || qualityRequested) return;
+  if (config.platform === 'local' || !config.requestQuality || qualityRequested) return;
   const qn = Number(config.preferredQuality);
   if (!Number.isFinite(qn) || qn < 0) return;
   qualityTimer = window.setTimeout(() => {
@@ -398,6 +448,7 @@ function scheduleQuality(attempt = 0) {
 }
 
 function currentQuality() {
+  if (config.platform === 'local') return localQuality();
   const active = document.querySelector(
     '.bpx-player-ctrl-quality-menu-item.bpx-state-active, '
       + '.bpx-player-ctrl-quality-menu-item[aria-checked="true"]',
@@ -415,6 +466,11 @@ function currentQuality() {
 }
 
 function collectQualityOptions() {
+  if (config.platform === 'local') {
+    const quality = localQuality();
+    qualityOptionsState = [{ quality, label: qualityLabel(quality), local: true }];
+    return qualityOptionsState;
+  }
   const options = [];
   for (const item of document.querySelectorAll('.bpx-player-ctrl-quality-menu-item')) {
     const quality = normalizeQuality(item.dataset.value);
@@ -432,6 +488,12 @@ function collectQualityOptions() {
 }
 
 async function refreshQualityOptions() {
+  if (config.platform === 'local') {
+    collectQualityOptions();
+    send('quality-options', { options: currentQualityOptions() });
+    emitState(true);
+    return;
+  }
   collectQualityOptions();
   if (!qualityOptionsState.length) {
     const trigger = document.querySelector('.bpx-player-ctrl-quality-result')
@@ -443,7 +505,7 @@ async function refreshQualityOptions() {
       trigger?.click();
     } catch {}
   }
-  send('quality-options', { options: qualityOptionsState.map((option) => ({ ...option })) });
+  send('quality-options', { options: currentQualityOptions() });
   emitState(true);
 }
 
@@ -472,7 +534,7 @@ function currentState(extra = {}) {
     decodedQuality: qualityFromResolution(),
     width: Number(video.videoWidth) || 0,
     height: Number(video.videoHeight) || 0,
-    qualityOptions: qualityOptionsState.map((option) => ({ ...option })),
+    qualityOptions: currentQualityOptions(),
     spatialAudio: { ...spatialAudioState, level: spatialLevel },
     ...extra,
   };
@@ -675,6 +737,9 @@ ipcRenderer.on(COMMAND_CHANNEL, (_event, command) => {
   if (!command || typeof command !== 'object') return;
   if (command.type === 'configure') {
     config = {
+      platform: String(command.platform || 'bilibili').toLowerCase() === 'local'
+        ? 'local' : 'bilibili',
+      mediaUrl: String(command.mediaUrl || ''),
       autoplay: Boolean(command.autoplay),
       startSeconds: finiteTime(command.startSeconds) || 0,
       endSeconds: finiteTime(command.endSeconds),
@@ -693,6 +758,8 @@ ipcRenderer.on(COMMAND_CHANNEL, (_event, command) => {
     if (!manualSeeked) startApplied = false;
     advanced = false;
     qualityRequested = false;
+    qualityOptionsState = [];
+    configureLocalVideo();
     if (video) {
       applyStart();
       applyPlaybackIntent();

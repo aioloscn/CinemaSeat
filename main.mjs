@@ -1,8 +1,8 @@
 import { app, BrowserWindow, ipcMain, Menu, session, shell } from 'electron';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, watch, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, watch, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CinemaLiveAudienceClient } from './electron/cinema-live-client.mjs';
@@ -19,6 +19,7 @@ const rendererPreload = join(projectRoot, 'renderer-preload.cjs');
 const playerPreload = join(projectRoot, 'preload.cjs');
 const bilibiliPartition = 'persist:cinema-bilibili';
 const smokeTest = process.argv.includes('--smoke-test');
+const localSmokeTest = smokeTest && process.argv.includes('--smoke-local');
 const persistenceSmoke = smokeTest && process.argv.includes('--smoke-persistence');
 const createShortcutRequested = process.argv.includes('--create-desktop-shortcut');
 if (smokeTest) {
@@ -45,6 +46,7 @@ const mimeTypes = new Map([
 let mainWindow = null;
 let loginWindow = null;
 let staticServer = null;
+let staticServerOrigin = '';
 let audienceSnapshotRuntime = null;
 let audienceSnapshotStatus = {
   state: 'starting',
@@ -100,18 +102,26 @@ function sendToMainWindow(channel, payload) {
 
 function normalizePlaybackState(value) {
   if (!value || typeof value !== 'object') return null;
+  const platform = String(value.platform
+    || (value.localPath ? 'local' : 'bilibili')).toLowerCase();
   const bvid = String(value.bvid || '');
+  const localPath = String(value.localPath || value.path || '').trim();
   const page = Number(value.page);
   const positionSeconds = Number(value.positionSeconds);
-  if (!/^BV[0-9A-Za-z]+$/.test(bvid)
-    || !Number.isSafeInteger(page) || page < 1
-    || !Number.isFinite(positionSeconds) || positionSeconds < 0) {
+  const validSource = platform === 'local'
+    ? Boolean(localPath)
+    : platform === 'bilibili'
+      && /^BV[0-9A-Za-z]+$/.test(bvid)
+      && Number.isSafeInteger(page) && page >= 1;
+  if (!validSource || !Number.isFinite(positionSeconds) || positionSeconds < 0) {
     return null;
   }
   return {
     version: 1,
+    platform,
     bvid,
-    page,
+    page: platform === 'bilibili' ? page : 1,
+    localPath: platform === 'local' ? localPath : '',
     quality: [16, 32, 64, 80].includes(Number(value.quality))
       ? Number(value.quality) : null,
     volume: Number.isFinite(Number(value.volume))
@@ -279,6 +289,38 @@ function stopVideosConfigWatcher() {
   videosConfigWatcher = null;
 }
 
+function comparablePath(filePath) {
+  const resolved = resolve(String(filePath || ''));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+async function configuredLocalVideoPath(rawPath) {
+  const requested = String(rawPath || '').trim();
+  if (!requested || !['.mp4', '.webm'].includes(extname(requested).toLowerCase())) {
+    return null;
+  }
+  try {
+    const config = JSON.parse(await readFile(videosConfigPath, 'utf8'));
+    const configDirectory = dirname(videosConfigPath);
+    const requestedKey = comparablePath(resolve(configDirectory, requested));
+    for (const source of Array.isArray(config?.sources) ? config.sources : []) {
+      if (String(source?.platform || '').toLowerCase() !== 'local') continue;
+      const entries = Array.isArray(source.items) && source.items.length > 0
+        ? source.items
+        : [source];
+      for (const entry of entries) {
+        const candidate = String(entry?.path || '').trim();
+        const resolvedCandidate = candidate ? resolve(configDirectory, candidate) : '';
+        if (resolvedCandidate && comparablePath(resolvedCandidate) === requestedKey) {
+          const info = await stat(resolvedCandidate);
+          return info.isFile() ? resolvedCandidate : null;
+        }
+      }
+    }
+  } catch {}
+  return null;
+}
+
 function isAllowedBilibiliVideo(rawUrl) {
   if (rawUrl === '' || rawUrl === 'about:blank') return true;
   try {
@@ -286,6 +328,17 @@ function isAllowedBilibiliVideo(rawUrl) {
     return url.protocol === 'https:'
       && (url.hostname === 'www.bilibili.com' || url.hostname === 'bilibili.com')
       && url.pathname.startsWith('/video/');
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedVideoSurface(rawUrl) {
+  if (isAllowedBilibiliVideo(rawUrl)) return true;
+  if (!staticServerOrigin) return false;
+  try {
+    const url = new URL(rawUrl);
+    return url.origin === staticServerOrigin && url.pathname === '/local-player.html';
   } catch {
     return false;
   }
@@ -495,7 +548,7 @@ async function openBilibiliLogin(parent) {
 
 function installWebviewPolicy(window) {
   window.webContents.on('will-attach-webview', (event, preferences, params) => {
-    if (!isAllowedBilibiliVideo(params.src)) {
+    if (!isAllowedVideoSurface(params.src)) {
       event.preventDefault();
       return;
     }
@@ -517,7 +570,7 @@ function installWebviewPolicy(window) {
     guest.setWindowOpenHandler(() => ({ action: 'deny' }));
     guest.on('before-input-event', handleElectronPlayerInput);
     const guard = (event, url) => {
-      if (!isAllowedBilibiliVideo(url)) event.preventDefault();
+      if (!isAllowedVideoSurface(url)) event.preventDefault();
     };
     guest.on('will-navigate', guard);
     guest.on('will-redirect', guard);
@@ -676,45 +729,88 @@ function parseRange(header, size) {
   return { start, end: Math.min(end, size - 1) };
 }
 
+function writeTextResponse(response, status, text) {
+  response.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8' });
+  response.end(text);
+}
+
+async function serveFile(request, response, path) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    writeTextResponse(response, 405, 'Method not allowed');
+    return;
+  }
+  const info = await stat(path);
+  if (!info.isFile()) throw new Error('Not a file');
+  const size = info.size;
+  const rangeHeader = request.headers.range;
+  const range = rangeHeader ? parseRange(rangeHeader, size) : null;
+  if (rangeHeader && !range) {
+    response.writeHead(416, {
+      'Content-Range': `bytes */${size}`,
+      'Accept-Ranges': 'bytes',
+      'Content-Type': 'text/plain; charset=utf-8',
+    });
+    response.end('Range not satisfiable');
+    return;
+  }
+  const start = range?.start ?? 0;
+  const end = range?.end ?? Math.max(0, size - 1);
+  const length = size === 0 ? 0 : end - start + 1;
+  response.writeHead(range ? 206 : 200, {
+    'Content-Type': mimeTypes.get(extname(path).toLowerCase()) || 'application/octet-stream',
+    'Content-Length': length,
+    'Accept-Ranges': 'bytes',
+    ...(range ? { 'Content-Range': `bytes ${start}-${end}/${size}` } : {}),
+    'Cache-Control': 'no-cache',
+  });
+  if (request.method === 'HEAD' || length === 0) {
+    response.end();
+    return;
+  }
+  const stream = createReadStream(path, { start, end });
+  stream.on('error', (error) => response.destroy(error));
+  response.on('close', () => stream.destroy());
+  stream.pipe(response);
+}
+
+async function serveConfiguredLocalVideo(request, response, pathname) {
+  if (pathname !== '/local-media') return false;
+  let requestedPath = '';
+  try {
+    requestedPath = new URL(request.url || '/', 'http://127.0.0.1').searchParams.get('path') || '';
+  } catch {}
+  const mediaPath = await configuredLocalVideoPath(requestedPath);
+  if (!mediaPath) {
+    writeTextResponse(response, 404, 'Not found');
+    return true;
+  }
+  try {
+    await serveFile(request, response, mediaPath);
+  } catch {
+    if (!response.headersSent) writeTextResponse(response, 404, 'Not found');
+    else response.destroy();
+  }
+  return true;
+}
+
 async function serveStatic(request, response) {
   let pathname = '';
   try {
     pathname = new URL(request.url || '/', 'http://127.0.0.1').pathname;
   } catch {}
+  if (await serveConfiguredLocalVideo(request, response, pathname)) return;
   const path = pathname === '/videos.json'
     ? videosConfigPath
     : resolveStaticPath(request.url || '/');
   if (!path) {
-    response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    response.end('Not found');
+    writeTextResponse(response, 404, 'Not found');
     return;
   }
   try {
-    const body = await readFile(path);
-    const contentType = mimeTypes.get(extname(path).toLowerCase()) || 'application/octet-stream';
-    const range = parseRange(request.headers.range, body.length);
-    if (range) {
-      const chunk = body.subarray(range.start, range.end + 1);
-      response.writeHead(206, {
-        'Content-Type': contentType,
-        'Content-Length': chunk.length,
-        'Accept-Ranges': 'bytes',
-        'Content-Range': `bytes ${range.start}-${range.end}/${body.length}`,
-        'Cache-Control': 'no-cache',
-      });
-      response.end(request.method === 'HEAD' ? undefined : chunk);
-      return;
-    }
-    response.writeHead(200, {
-      'Content-Type': contentType,
-      'Content-Length': body.length,
-      'Accept-Ranges': 'bytes',
-      'Cache-Control': 'no-cache',
-    });
-    response.end(request.method === 'HEAD' ? undefined : body);
+    await serveFile(request, response, path);
   } catch {
-    response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    response.end('Not found');
+    if (!response.headersSent) writeTextResponse(response, 404, 'Not found');
+    else response.destroy();
   }
 }
 
@@ -726,7 +822,8 @@ async function startStaticServer() {
     staticServer.once('error', reject);
     staticServer.listen(0, '127.0.0.1', resolveListening);
   });
-  return `http://127.0.0.1:${staticServer.address().port}/`;
+  staticServerOrigin = `http://127.0.0.1:${staticServer.address().port}`;
+  return `${staticServerOrigin}/`;
 }
 
 async function startAudienceSnapshotServer() {
@@ -761,6 +858,148 @@ function startAudienceLiveClient() {
     onEvent: (event) => sendToMainWindow('cinema:audience-event', event),
   });
   audienceLiveClient.start();
+}
+
+async function runLocalSmokeTest(window) {
+  const deadline = Date.now() + 30_000;
+  const wait = (milliseconds) => new Promise((resolveWait) => {
+    setTimeout(resolveWait, milliseconds);
+  });
+  try {
+    let sourceIndex = -1;
+    while (Date.now() < deadline) {
+      sourceIndex = await window.webContents.executeJavaScript(
+        'window.cinemaPlayer?.sources.findIndex((source) => source.platform === \'local\') ?? -1',
+      );
+      if (sourceIndex >= 0) break;
+      await wait(100);
+    }
+    if (sourceIndex < 0) throw new Error('videos.json 中没有本地视频');
+
+    await window.webContents.executeJavaScript(
+      `window.cinemaPlayer.select(${sourceIndex})`,
+    );
+    let state = null;
+    while (Date.now() < deadline) {
+      state = await window.webContents.executeJavaScript(
+        'window.cinemaPlayer?.debugState?.() || null',
+      );
+      if (state?.sourcePlatform === 'local'
+        && state.frameReady
+        && state.quality === 80
+        && state.width >= 1920
+        && state.height >= 1080) {
+        break;
+      }
+      await wait(150);
+    }
+    if (state?.sourcePlatform !== 'local'
+      || !state.frameReady
+      || state.quality !== 80
+      || state.width < 1920
+      || state.height < 1080) {
+      throw new Error(`本地视频未加载为 1080P：${JSON.stringify(state)}`);
+    }
+
+    const source = await window.webContents.executeJavaScript(
+      'window.cinemaPlayer.currentSource',
+    );
+    await window.webContents.executeJavaScript('window.cinemaPlayer.play()');
+    const playbackDeadline = Math.min(deadline, Date.now() + 8_000);
+    while (Date.now() < playbackDeadline) {
+      state = await window.webContents.executeJavaScript(
+        'window.cinemaPlayer.debugState()',
+      );
+      if (!state.paused
+        && state.currentTime >= Number(source.startSeconds) + 0.5
+        && state.currentTime < Number(source.endSeconds)) {
+        break;
+      }
+      await wait(150);
+    }
+    if (state.paused
+      || state.currentTime < Number(source.startSeconds) + 0.5
+      || state.currentTime >= Number(source.endSeconds)) {
+      throw new Error(`本地视频未从配置起点播放：${JSON.stringify(state)}`);
+    }
+
+    await wait(800);
+    const ui = await window.webContents.executeJavaScript(`(() => {
+      const quality = document.querySelector('.dock__quality');
+      const menu = document.querySelector('.quality-menu');
+      quality.click();
+      const visibleQualityOptions = [...menu.querySelectorAll('[data-quality]')]
+        .filter((button) => !button.hidden)
+        .map((button) => Number(button.dataset.quality));
+      quality.click();
+      return {
+        title: document.querySelector('.dock__title')?.textContent || '',
+        qualityLabel: quality.textContent || '',
+        visibleQualityOptions,
+        lightingFrames: window.cinemaScreenLightingStats?.frameCount || 0,
+      };
+    })()`);
+    if (ui.qualityLabel !== '1080P'
+      || ui.visibleQualityOptions.length !== 1
+      || ui.visibleQualityOptions[0] !== 80
+      || ui.lightingFrames <= 0) {
+      throw new Error(`本地视频 HUD 校验失败：${JSON.stringify(ui)}`);
+    }
+
+    const image = await window.webContents.capturePage();
+    const screenshot = join(app.getPath('temp'), 'cinema-seat-local-smoke.png');
+    await writeFile(screenshot, image.toPNG());
+    const firstState = state;
+    await window.webContents.executeJavaScript('window.cinemaPlayer.next()');
+    const nextDeadline = Math.min(deadline, Date.now() + 8_000);
+    let nextState = null;
+    let nextSource = null;
+    while (Date.now() < nextDeadline) {
+      nextState = await window.webContents.executeJavaScript(
+        'window.cinemaPlayer.debugState()',
+      );
+      nextSource = await window.webContents.executeJavaScript(
+        'window.cinemaPlayer.currentSource',
+      );
+      if (nextState.sourceIndex === sourceIndex + 1
+        && nextState.sourcePlatform === 'local'
+        && nextState.frameReady
+        && !nextState.paused
+        && nextState.currentTime >= Number(nextSource?.startSeconds) + 0.5) {
+        break;
+      }
+      await wait(150);
+    }
+    if (nextState?.sourceIndex !== sourceIndex + 1
+      || nextState.sourcePlatform !== 'local'
+      || !nextState.frameReady
+      || nextState.paused
+      || !String(nextSource?.title || '').includes('第2集')) {
+      throw new Error(`本地视频切集失败：${JSON.stringify(nextState)}`);
+    }
+    console.log(JSON.stringify({
+      ok: true,
+      screenshot,
+      sourceIndex,
+      source: {
+        title: source.title,
+        startSeconds: source.startSeconds,
+        endSeconds: source.endSeconds,
+      },
+      state: firstState,
+      nextState,
+      nextTitle: nextSource.title,
+      ui,
+    }));
+    window.close();
+    setTimeout(() => app.exit(0), 1200);
+  } catch (error) {
+    console.error(JSON.stringify({
+      ok: false,
+      error: error?.message || String(error),
+    }));
+    app.exit(1);
+  }
 }
 
 async function runSmokeTest(window) {
@@ -1927,7 +2166,8 @@ function createMainWindow(url) {
       window.show();
     }
   });
-  if (smokeTest) void runSmokeTest(window);
+  if (localSmokeTest) void runLocalSmokeTest(window);
+  else if (smokeTest) void runSmokeTest(window);
   return window;
 }
 

@@ -1,6 +1,13 @@
-// Config-driven Bilibili player surface consumed by the cinema HUD.
+// Config-driven video surface consumed by the cinema HUD.
 const DEFAULT_CONFIG_URL = './videos.json';
 const BVID_RE = /BV[0-9A-Za-z]+/;
+const LOCAL_QUALITY = 80;
+const QUALITY_LABELS = new Map([
+  [16, '360P'],
+  [32, '480P'],
+  [64, '720P'],
+  [80, '1080P'],
+]);
 
 export function parseMediaTime(value) {
   if (value === null || value === undefined || value === '') return 0;
@@ -17,39 +24,62 @@ function bilibiliVideoId(source) {
   return String(source?.url || '').match(BVID_RE)?.[0] || '';
 }
 
-function expandSources(config) {
+function localVideoPath(source) {
+  return String(source?.path || '').trim();
+}
+
+function sameSource(left, right) {
+  if (!left || !right || left.platform !== right.platform) return false;
+  if (left.platform === 'local') return left.localPath === right.localPath;
+  return left.bvid === right.bvid && left.page === right.page;
+}
+
+function sourceMatchesPlayback(source, playback) {
+  if (!source || !playback || source.platform !== playback.platform) return false;
+  if (source.platform === 'local') return source.localPath === playback.localPath;
+  return source.bvid === playback.bvid && source.page === Number(playback.page);
+}
+
+export function expandSources(config) {
   const sources = [];
   for (const raw of Array.isArray(config?.sources) ? config.sources : []) {
     const platform = String(raw?.platform || 'bilibili').toLowerCase();
-    if (platform !== 'bilibili' || raw?.display === false) continue;
+    if (!['bilibili', 'local'].includes(platform) || raw?.display === false) continue;
     const collection = Array.isArray(raw.items) && raw.items.length > 0;
     const items = collection ? raw.items : [null];
     for (const item of items) {
       if (item?.display === false) continue;
-      const bvid = bilibiliVideoId({ ...raw, ...item });
-      if (!bvid) continue;
-      const page = Math.max(1, Number(item?.page) || Number(raw.page) || 1);
+      const combined = { ...raw, ...item };
+      const bvid = platform === 'bilibili' ? bilibiliVideoId(combined) : '';
+      const localPath = platform === 'local' ? localVideoPath(combined) : '';
+      if ((platform === 'bilibili' && !bvid) || (platform === 'local' && !localPath)) continue;
+      const page = platform === 'bilibili'
+        ? Math.max(1, Number(item?.page) || Number(raw.page) || 1)
+        : 1;
       const startSeconds = parseMediaTime(item?.startSeconds ?? item?.start ?? raw.startSeconds ?? raw.start);
       const endValue = item?.endSeconds ?? item?.end ?? raw.endSeconds ?? raw.end;
       const endSeconds = endValue === null || endValue === undefined || endValue === ''
         ? null : parseMediaTime(endValue);
       const parentTitle = String(raw.title || '').trim();
-      const itemTitle = String(item?.title || parentTitle || bvid).trim();
+      const sourceLabel = bvid || localPath;
+      const itemTitle = String(item?.title || parentTitle || sourceLabel).trim();
       const title = collection && parentTitle && itemTitle !== parentTitle
         ? `${parentTitle} · ${itemTitle}`
-        : itemTitle || parentTitle || bvid;
+        : itemTitle || parentTitle || sourceLabel;
       const collectionId = collection
-        ? String(raw.id || raw.url || raw.title || bvid)
+        ? String(raw.id || raw.url || raw.title || sourceLabel)
         : '';
+      const fallbackId = platform === 'local' ? `local:${localPath}` : bvid;
       sources.push({
-        id: String(item?.id || raw.id || bvid),
+        id: String(item?.id || raw.id || fallbackId),
         title,
         itemTitle,
         collection,
         collectionId,
-        collectionTitle: collection ? parentTitle || bvid : '',
-        platform: 'bilibili',
+        collectionTitle: collection ? parentTitle || sourceLabel : '',
+        platform,
         bvid,
+        localPath,
         page,
         startSeconds,
         endSeconds,
@@ -65,7 +95,7 @@ export async function loadVideoConfig(url = DEFAULT_CONFIG_URL) {
   if (!response.ok) throw new Error(`视频配置加载失败：HTTP ${response.status}`);
   const config = await response.json();
   const sources = expandSources(config);
-  if (!sources.length) throw new Error('视频配置中没有可用的 B站视频');
+  if (!sources.length) throw new Error('视频配置中没有可用的视频');
   return { raw: config, sources };
 }
 
@@ -77,7 +107,10 @@ function findDefaultIndex(config, sources) {
     return index >= 0 && index < sources.length ? index : 0;
   }
   const index = sources.findIndex((source) => (
-    source.id === selector || source.bvid === selector || source.title === selector
+    source.id === selector
+      || source.bvid === selector
+      || source.localPath === selector
+      || source.title === selector
   ));
   return index >= 0 ? index : 0;
 }
@@ -142,6 +175,29 @@ export class BilibiliPlayer {
     return this.sources[this.sourceIndex] || null;
   }
 
+  get currentPlatform() {
+    return this.currentSource?.platform || 'bilibili';
+  }
+
+  localMediaUrl(source = this.currentSource) {
+    if (!source?.localPath) return '';
+    const origin = globalThis.location?.origin || 'http://127.0.0.1';
+    const url = new URL('/local-media', origin);
+    url.searchParams.set('path', source.localPath);
+    return url.href;
+  }
+
+  localSurfaceUrl() {
+    const origin = globalThis.location?.origin || 'http://127.0.0.1';
+    const url = new URL('/local-player.html', origin);
+    url.searchParams.set('revision', String(Date.now()));
+    return url.href;
+  }
+
+  qualityTarget(source = this.currentSource) {
+    return source?.platform === 'local' ? LOCAL_QUALITY : this.preferredQuality;
+  }
+
   get playing() {
     return Boolean(this.state.attached && !this.state.paused && !this.state.ended);
   }
@@ -164,9 +220,7 @@ export class BilibiliPlayer {
       } catch {}
     }
     const restoredIndex = restored
-      ? this.sources.findIndex((source) => (
-        source.bvid === restored.bvid && source.page === Number(restored.page)
-      ))
+      ? this.sources.findIndex((source) => sourceMatchesPlayback(source, restored))
       : -1;
     this.sourceIndex = restoredIndex >= 0
       ? restoredIndex
@@ -205,10 +259,10 @@ export class BilibiliPlayer {
 
   applyVideoConfig(config) {
     const sources = expandSources(config);
-    if (!sources.length) throw new Error('视频配置中没有可用的 B站视频');
+    if (!sources.length) throw new Error('视频配置中没有可用的视频');
     const current = this.currentSource;
     const currentIndex = current
-      ? sources.findIndex((source) => source.bvid === current.bvid && source.page === current.page)
+      ? sources.findIndex((source) => sameSource(source, current))
       : -1;
     this.rawConfig = config;
     this.sources = sources;
@@ -246,9 +300,10 @@ export class BilibiliPlayer {
     });
     webview.addEventListener('did-fail-load', (event) => {
       if (event.errorCode === -3 || event.isMainFrame === false) return;
+      const surface = this.currentPlatform === 'local' ? '本地视频页面' : 'B站页面';
       this.publishState({
         attached: false,
-        error: `B站页面加载失败：${event.errorDescription || event.errorCode}`,
+        error: `${surface}加载失败：${event.errorDescription || event.errorCode}`,
       }, true);
     });
     webview.addEventListener('ipc-message', (event) => {
@@ -311,7 +366,9 @@ export class BilibiliPlayer {
         volume: this.volumePreference,
         muted: this.mutedPreference,
         quality: Number(payload.decodedQuality) || payload.quality,
-        qualityTarget: [16, 32, 64, 80].includes(preferred) ? preferred : this.preferredQuality,
+        qualityTarget: this.currentPlatform === 'local'
+          ? LOCAL_QUALITY
+          : [16, 32, 64, 80].includes(preferred) ? preferred : this.preferredQuality,
         decodedQuality: Number(payload.decodedQuality) || null,
       });
       return;
@@ -322,7 +379,7 @@ export class BilibiliPlayer {
         volume: this.volumePreference,
         muted: this.mutedPreference,
         quality: Number(payload.decodedQuality) || payload.quality,
-        qualityTarget: this.preferredQuality,
+        qualityTarget: this.qualityTarget(),
         decodedQuality: Number(payload.decodedQuality) || null,
       });
       return;
@@ -353,11 +410,14 @@ export class BilibiliPlayer {
       return;
     }
     if (payload.type === 'quality-options') {
+      const options = Array.isArray(payload.options)
+        ? payload.options.map((option) => ({ ...option }))
+        : [];
       this.publishState({
         ...this.state,
-        qualityOptions: Array.isArray(payload.options)
-          ? payload.options.map((option) => ({ ...option }))
-          : [],
+        qualityOptions: this.currentPlatform === 'local'
+          ? [{ quality: LOCAL_QUALITY, label: QUALITY_LABELS.get(LOCAL_QUALITY) }]
+          : options,
       }, true);
       return;
     }
@@ -417,35 +477,44 @@ export class BilibiliPlayer {
       Number(source.startSeconds) || 0,
       Number(startSeconds) || Number(source.startSeconds) || 0,
     );
+    const local = source.platform === 'local';
     this.publishState({
       attached: false,
       paused: true,
       ended: false,
       currentTime: this.resumeSeconds,
       duration: null,
-      quality: null,
+      quality: local ? LOCAL_QUALITY : null,
       width: 0,
       height: 0,
-      qualityOptions: [],
-      qualityStatus: 'idle',
-      qualityRequested: null,
+      qualityOptions: local
+        ? [{ quality: LOCAL_QUALITY, label: QUALITY_LABELS.get(LOCAL_QUALITY) }]
+        : [],
+      qualityStatus: local ? 'confirmed' : 'idle',
+      qualityRequested: local ? LOCAL_QUALITY : null,
       qualityError: null,
       error: null,
+      qualityTarget: this.qualityTarget(source),
     }, true);
-    this.webview.src = `https://www.bilibili.com/video/${source.bvid}/?p=${source.page}`;
+    this.webview.src = local
+      ? this.localSurfaceUrl()
+      : `https://www.bilibili.com/video/${source.bvid}/?p=${source.page}`;
   }
 
   configureGuest() {
     const source = this.currentSource;
     if (!source) return;
+    const local = source.platform === 'local';
     this.send({
       type: 'configure',
+      platform: source.platform,
+      mediaUrl: local ? this.localMediaUrl(source) : '',
       autoplay: this.autoplay,
       startSeconds: this.resumeSeconds ?? source.startSeconds,
       endSeconds: source.endSeconds,
       playbackId: this.sourceIndex + 1,
-      preferredQuality: this.preferredQuality,
-      requestQuality: this.bilibiliLoggedIn || this.preferredQuality <= 32,
+      preferredQuality: local ? LOCAL_QUALITY : this.preferredQuality,
+      requestQuality: !local && (this.bilibiliLoggedIn || this.preferredQuality <= 32),
       volume: this.volumePreference,
       muted: this.mutedPreference,
     });
@@ -453,6 +522,7 @@ export class BilibiliPlayer {
 
   setLoginState(loggedIn) {
     this.bilibiliLoggedIn = Boolean(loggedIn);
+    if (this.currentPlatform === 'local') return this.bilibiliLoggedIn;
     this.configureGuest();
     return this.bilibiliLoggedIn;
   }
@@ -460,7 +530,8 @@ export class BilibiliPlayer {
   reloadAtQuality(qn) {
     const source = this.currentSource;
     const quality = Number(qn);
-    if (!source || !this.webview || ![16, 32, 64, 80].includes(quality)) return false;
+    if (!source || source.platform === 'local' || !this.webview
+      || ![16, 32, 64, 80].includes(quality)) return false;
     this.autoplay = this.playing;
     this.preferredQuality = quality;
     this.resumeSeconds = Math.max(
@@ -586,6 +657,36 @@ export class BilibiliPlayer {
     if (![16, 32, 64, 80].includes(target)) {
       return { ok: false, requested: target, error: '不支持的清晰度' };
     }
+    if (this.currentPlatform === 'local') {
+      if (target !== LOCAL_QUALITY) {
+        const error = `本地视频固定为 ${QUALITY_LABELS.get(LOCAL_QUALITY)}`;
+        this.publishState({
+          ...this.state,
+          quality: LOCAL_QUALITY,
+          decodedQuality: LOCAL_QUALITY,
+          qualityStatus: 'failed',
+          qualityTarget: LOCAL_QUALITY,
+          qualityRequested: target,
+          qualityError: error,
+        }, true);
+        return { ok: false, requested: target, quality: LOCAL_QUALITY, error };
+      }
+      this.publishState({
+        ...this.state,
+        quality: LOCAL_QUALITY,
+        decodedQuality: LOCAL_QUALITY,
+        qualityStatus: 'confirmed',
+        qualityTarget: LOCAL_QUALITY,
+        qualityRequested: LOCAL_QUALITY,
+        qualityError: null,
+      }, true);
+      return {
+        ok: true,
+        requested: LOCAL_QUALITY,
+        quality: LOCAL_QUALITY,
+        final: { ...this.state },
+      };
+    }
     this.preferredQuality = target;
     const decodedQuality = () => {
       const decoded = Number(this.state.decodedQuality);
@@ -641,7 +742,7 @@ export class BilibiliPlayer {
       }
       if (!commandRejected) {
         const actual = decodedQuality();
-        const label = { 16: '360P', 32: '480P', 64: '720P', 80: '1080P' }[target];
+        const label = QUALITY_LABELS.get(target);
         const error = `播放器已接受 ${label} 选择，但实际解码分辨率仍为 ${actual || '未知'}`;
         this.publishState({
           ...this.state,
@@ -710,6 +811,19 @@ export class BilibiliPlayer {
   }
 
   refreshQualityOptions() {
+    if (this.currentPlatform === 'local') {
+      this.publishState({
+        ...this.state,
+        quality: LOCAL_QUALITY,
+        decodedQuality: LOCAL_QUALITY,
+        qualityOptions: [{ quality: LOCAL_QUALITY, label: QUALITY_LABELS.get(LOCAL_QUALITY) }],
+        qualityTarget: LOCAL_QUALITY,
+        qualityStatus: 'confirmed',
+        qualityRequested: LOCAL_QUALITY,
+        qualityError: null,
+      }, true);
+      return;
+    }
     this.send({ type: 'refresh-quality' });
   }
 
@@ -718,8 +832,10 @@ export class BilibiliPlayer {
     if (!source || !this.state.attached) return null;
     return {
       version: 1,
-      bvid: source.bvid,
-      page: source.page,
+      platform: source.platform,
+      bvid: source.bvid || '',
+      page: source.page || 1,
+      localPath: source.localPath || '',
       sourceIndex: this.sourceIndex,
       title: source.title,
       positionSeconds: Math.max(
@@ -728,7 +844,7 @@ export class BilibiliPlayer {
       ),
       durationSeconds: Number.isFinite(Number(this.state.duration))
         ? Math.floor(Number(this.state.duration)) : null,
-      quality: this.preferredQuality,
+      quality: this.qualityTarget(source),
       volume: this.volumePreference,
       muted: this.mutedPreference,
       updatedAtMs: Date.now(),
@@ -740,8 +856,10 @@ export class BilibiliPlayer {
     const snapshot = this.playbackSnapshot();
     if (!snapshot) return false;
     const signature = [
+      snapshot.platform,
       snapshot.bvid,
       snapshot.page,
+      snapshot.localPath,
       snapshot.positionSeconds,
       snapshot.quality,
       snapshot.volume,
@@ -792,9 +910,12 @@ export class BilibiliPlayer {
       sourceIndex: this.sourceIndex,
       preferredQuality: this.preferredQuality,
       sourceTitle: this.currentSource?.title || '',
-      sourceUrl: this.currentSource
-        ? `https://www.bilibili.com/video/${this.currentSource.bvid}/?p=${this.currentSource.page}`
-        : '',
+      sourcePlatform: this.currentSource?.platform || '',
+      sourceUrl: this.currentSource?.platform === 'local'
+        ? this.localMediaUrl(this.currentSource)
+        : this.currentSource
+          ? `https://www.bilibili.com/video/${this.currentSource.bvid}/?p=${this.currentSource.page}`
+          : '',
       domReady: this.domReady,
       guestReady: this.guestReady,
       frameReady: this.frameReady,

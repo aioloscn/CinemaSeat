@@ -6,6 +6,9 @@ const COMMAND_CHANNEL = 'cinema:player-command';
 const STYLE_ID = 'cinema-bilibili-video-only';
 const STATE_INTERVAL_MS = 250;
 const LIGHT_SAMPLE_INTERVAL_MS = 80;
+const PREVIEW_FRAME_INTERVAL_MS = 160;
+const PREVIEW_FRAME_WIDTH = 320;
+const PREVIEW_FRAME_HEIGHT = 180;
 const LIGHT_CELLS_X = 8;
 const LIGHT_CELLS_Y = 3;
 const SPEAKER_POSITIONS = [
@@ -24,6 +27,7 @@ let config = {
   requestQuality: false,
   volume: 1,
   muted: false,
+  previewCapture: false,
 };
 let video = null;
 let attachedToken = 0;
@@ -47,6 +51,11 @@ let lightCanvas = null;
 let lightContext = null;
 let lastLightSampleAt = 0;
 let screenLightErrorReported = false;
+let previewCanvas = null;
+let previewContext = null;
+let previewTimer = 0;
+let previewFrameSequence = 0;
+let previewCaptureActive = false;
 let spatialAudio = null;
 let spatialAudioState = {
   ready: false,
@@ -227,6 +236,14 @@ function installVideoOnlyStyle() {
       background: #000 !important;
       cursor: none !important;
     }
+    html:not(.cinema-video-ready) body {
+      opacity: 0 !important;
+      visibility: hidden !important;
+    }
+    html.cinema-video-ready body {
+      opacity: 1 !important;
+      visibility: visible !important;
+    }
     body * {
       scrollbar-width: none !important;
     }
@@ -288,7 +305,7 @@ function installVideoOnlyStyle() {
       pointer-events: none !important;
     }
   `;
-  (document.head || document.documentElement).append(style);
+  (document.head || document.documentElement)?.append(style);
 }
 
 function sampleVideoLight(target = video, force = false) {
@@ -325,6 +342,62 @@ function sampleVideoLight(target = video, force = false) {
     }
     return false;
   }
+}
+
+function stopPreviewCapture() {
+  previewCaptureActive = false;
+  clearInterval(previewTimer);
+  previewTimer = 0;
+}
+
+function capturePreviewFrame() {
+  if (!previewCaptureActive || !video
+    || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return false;
+  try {
+    if (!previewCanvas) {
+      previewCanvas = document.createElement('canvas');
+      previewCanvas.width = PREVIEW_FRAME_WIDTH;
+      previewCanvas.height = PREVIEW_FRAME_HEIGHT;
+      previewContext = previewCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!previewContext) return false;
+    previewContext.fillStyle = '#000';
+    previewContext.fillRect(0, 0, PREVIEW_FRAME_WIDTH, PREVIEW_FRAME_HEIGHT);
+    const scale = Math.min(
+      PREVIEW_FRAME_WIDTH / video.videoWidth,
+      PREVIEW_FRAME_HEIGHT / video.videoHeight,
+    );
+    const width = Math.max(1, Math.round(video.videoWidth * scale));
+    const height = Math.max(1, Math.round(video.videoHeight * scale));
+    const x = Math.round((PREVIEW_FRAME_WIDTH - width) / 2);
+    const y = Math.round((PREVIEW_FRAME_HEIGHT - height) / 2);
+    previewContext.drawImage(video, x, y, width, height);
+    const pixels = previewContext.getImageData(
+      0,
+      0,
+      PREVIEW_FRAME_WIDTH,
+      PREVIEW_FRAME_HEIGHT,
+    ).data;
+    send('preview-frame', {
+      width: PREVIEW_FRAME_WIDTH,
+      height: PREVIEW_FRAME_HEIGHT,
+      pixels: pixels.buffer,
+      sequence: ++previewFrameSequence,
+      observedAtMs: Date.now(),
+    });
+    return true;
+  } catch (error) {
+    stopPreviewCapture();
+    send('preview-frame-error', { message: error?.message || String(error) });
+    return false;
+  }
+}
+
+function startPreviewCapture() {
+  if (previewCaptureActive) return;
+  previewCaptureActive = true;
+  capturePreviewFrame();
+  previewTimer = window.setInterval(capturePreviewFrame, PREVIEW_FRAME_INTERVAL_MS);
 }
 
 function followVideoLight(target, token) {
@@ -617,6 +690,7 @@ function announceVideoReady() {
   if (!video || videoReadyAnnounced) return;
   if (video.readyState < 1 || !video.videoWidth || !video.videoHeight) return;
   videoReadyAnnounced = true;
+  document.documentElement?.classList.add('cinema-video-ready');
   sampleVideoLight(video, true);
   send('video-ready', currentState());
   emitState(true);
@@ -646,6 +720,7 @@ function scheduleVideoReady() {
 function attachVideo(next) {
   if (!next || next === video) return;
   video = next;
+  document.documentElement?.classList.remove('cinema-video-ready');
   video.loop = false;
   video.controls = false;
   video.disablePictureInPicture = true;
@@ -751,6 +826,7 @@ ipcRenderer.on(COMMAND_CHANNEL, (_event, command) => {
         ? Math.max(0, Math.min(1, Number(command.volume))) : playbackVolume,
       muted: command.muted === undefined
         ? playbackMuted : Boolean(command.muted),
+      previewCapture: Boolean(command.previewCapture),
     };
     playbackVolume = config.volume;
     playbackMuted = config.muted || playbackVolume === 0;
@@ -765,7 +841,19 @@ ipcRenderer.on(COMMAND_CHANNEL, (_event, command) => {
       applyPlaybackIntent();
       scheduleQuality();
     }
+    if (config.previewCapture) startPreviewCapture();
+    else stopPreviewCapture();
     emitState(true);
+    return;
+  }
+  if (command.type === 'preview-capture-start') {
+    config.previewCapture = true;
+    startPreviewCapture();
+    return;
+  }
+  if (command.type === 'preview-capture-stop') {
+    config.previewCapture = false;
+    stopPreviewCapture();
     return;
   }
   if (command.type === 'play') {
@@ -829,6 +917,8 @@ ipcRenderer.on(COMMAND_CHANNEL, (_event, command) => {
   }
   if (command.type === 'refresh-quality') void refreshQualityOptions();
 });
+
+installVideoOnlyStyle();
 
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', boot, { once: true });

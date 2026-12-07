@@ -19,6 +19,8 @@ import { Audience } from './audience.js';
 import { CSS3DObject, CSS3DRenderer } from './lib/addons/CSS3DRenderer.js';
 import {
   BilibiliPlayer,
+  curtainHasMasks,
+  curtainClipPath,
   cyclicPlaylistTail,
   hasReachedLightsOnTime,
 } from './player.js';
@@ -136,28 +138,36 @@ async function start() {
   playerSurface.style.height = `${1200 * videoSurfaceHeight / videoSurfaceWidth}px`;
   playerSurface.style.display = 'none';
   let screenCurtainOpen = false;
-  let screenCurtainTop = 0;
-  let screenCurtainBottom = 0;
+  let screenCurtain = {
+    top: 0,
+    bottom: 0,
+    topLeft: { width: 0, height: 0 },
+    topRight: { width: 0, height: 0 },
+    bottomLeft: { width: 0, height: 0 },
+    bottomRight: { width: 0, height: 0 },
+  };
   let configuredScreenCurtainSource = null;
   const syncScreenCurtain = () => {
     playerSurface.classList.toggle('has-curtain', screenCurtainOpen);
     playerSurface.dataset.curtain = screenCurtainOpen ? '1' : '0';
-    playerSurface.dataset.curtainHeight = String(screenCurtainTop);
-    playerSurface.dataset.curtainBottom = String(screenCurtainBottom);
-    playerSurface.style.setProperty('--cinema-curtain-top', `${screenCurtainTop}%`);
-    playerSurface.style.setProperty('--cinema-curtain-bottom', `${screenCurtainBottom}%`);
+    playerSurface.dataset.curtainHeight = String(screenCurtain.top);
+    playerSurface.dataset.curtainBottom = String(screenCurtain.bottom);
+    playerSurface.style.setProperty('--cinema-curtain-path', curtainClipPath(screenCurtain));
   };
   const applyConfiguredScreenCurtains = (source) => {
     if (!source || source === configuredScreenCurtainSource) return;
     configuredScreenCurtainSource = source;
-    screenCurtainTop = Math.max(0, Math.min(100, Number(source.topCurtainPercent) || 0));
-    screenCurtainBottom = Math.max(0, Math.min(100, Number(source.bottomCurtainPercent) || 0));
-    screenCurtainOpen = screenCurtainTop > 0 || screenCurtainBottom > 0;
+    screenCurtain = structuredClone(source.curtain);
+    screenCurtainOpen = curtainHasMasks(screenCurtain);
     syncScreenCurtain();
   };
   syncScreenCurtain();
   window.cinemaDesktop?.onToggleCurtain?.(() => {
-    screenCurtainOpen = !screenCurtainOpen;
+    const opening = !screenCurtainOpen;
+    if (opening && !curtainHasMasks(screenCurtain)) {
+      screenCurtain = { ...screenCurtain, top: 10 };
+    }
+    screenCurtainOpen = opening;
     syncScreenCurtain();
   });
   const playerMount = document.createElement('div');
@@ -165,6 +175,26 @@ async function start() {
   playerMount.style.width = '100%';
   playerMount.style.height = '100%';
   playerSurface.append(playerMount);
+  const playerLoading = document.createElement('div');
+  playerLoading.className = 'cinema-screen-loading';
+  playerLoading.setAttribute('aria-live', 'polite');
+  playerLoading.hidden = true;
+  const playerLoadingLabel = document.createElement('p');
+  playerLoadingLabel.className = 'cinema-screen-loading__label';
+  playerLoadingLabel.textContent = '下一场';
+  const playerLoadingTitle = document.createElement('p');
+  playerLoadingTitle.className = 'cinema-screen-loading__title';
+  playerLoading.append(playerLoadingLabel, playerLoadingTitle);
+  playerSurface.append(playerLoading);
+  const hidePlayerLoading = () => {
+    playerLoading.classList.remove('is-visible');
+    playerLoading.hidden = true;
+  };
+  const showPlayerLoading = (source) => {
+    playerLoadingTitle.textContent = source.title;
+    playerLoading.hidden = false;
+    playerLoading.classList.add('is-visible');
+  };
   const playerObject = new CSS3DObject(playerSurface);
   playerObject.position.set(0, videoSurfaceCenterY, 0.02);
   playerObject.scale.setScalar(videoSurfaceWidth / 1200);
@@ -172,6 +202,8 @@ async function start() {
 
   let bilibiliPlayer = null;
   let externalState = null;
+  let playerLoadingSource = null;
+  let hasReadyExternalSource = false;
   let autoNextTimer = 0;
   const cancelAutoNext = () => {
     clearTimeout(autoNextTimer);
@@ -193,7 +225,16 @@ async function start() {
 
   rig = new Rig(camera, { fade: dom.fade });
   const audio = new CinemaAudio(dom.video);
-  const preview = new SeatPreview(renderer, scene, dom.previewWindow);
+  const preview = new SeatPreview(renderer, scene, dom.previewWindow, { screen });
+  const previewFrameStats = {
+    received: 0,
+    applied: 0,
+    rejected: 0,
+    width: 0,
+    height: 0,
+    lastObservedAtMs: 0,
+  };
+  window.cinemaPreviewStats = previewFrameStats;
 
   // The preview overlay is only needed while a seat preview is visible. During normal
   // playback the scene is rendered directly, avoiding an extra full-screen pass.
@@ -324,7 +365,9 @@ async function start() {
       if (seat) {
         preview.show(seat);
         dom.previewCaption.textContent = `${seatName(seat)}${isTaken(seat) ? ' · 已入座' : ''}`;
+        bilibiliPlayer?.startPreviewCapture();
       } else {
+        bilibiliPlayer?.stopPreviewCapture();
         preview.hide();
       }
       dom.panel.classList.toggle('is-previewing', !!seat);
@@ -1063,11 +1106,14 @@ async function start() {
       return;
     }
     if (key === 'CurtainUp' || key === 'CurtainDown') {
-      if (!screenCurtainOpen || screenCurtainTop <= 0) return;
-      screenCurtainTop = Math.max(
-        1,
-        Math.min(100, screenCurtainTop + (key === 'CurtainUp' ? -1 : 1)),
-      );
+      if (!screenCurtainOpen || screenCurtain.top <= 0) return;
+      screenCurtain = {
+        ...screenCurtain,
+        top: Math.max(
+          1,
+          Math.min(100, screenCurtain.top + (key === 'CurtainUp' ? -1 : 1)),
+        ),
+      };
       syncScreenCurtain();
       return;
     }
@@ -1134,6 +1180,14 @@ async function start() {
 
   function applyExternalPlayerState(state, source) {
     externalState = state;
+    const ready = Boolean(bilibiliPlayer?.frameReady && state?.attached && !state?.error);
+    if (ready) {
+      hasReadyExternalSource = true;
+      hidePlayerLoading();
+    } else if (source && source !== playerLoadingSource && hasReadyExternalSource) {
+      showPlayerLoading(source);
+    }
+    playerLoadingSource = source;
     if (source) {
       dom.title.textContent = source.title;
       dom.panelTitle.textContent = source.title;
@@ -1161,6 +1215,15 @@ async function start() {
       onStateChange: applyExternalPlayerState,
       onEdge: handleBilibiliEdge,
       onScreenLight: applyGuestScreenLight,
+      onPreviewFrame: (payload) => {
+        previewFrameStats.received += 1;
+        previewFrameStats.width = Number(payload?.width) || 0;
+        previewFrameStats.height = Number(payload?.height) || 0;
+        previewFrameStats.lastObservedAtMs = Number(payload?.observedAtMs) || Date.now();
+        if (preview.setVideoFrame(payload)) previewFrameStats.applied += 1;
+        else previewFrameStats.rejected += 1;
+      },
+      onVideoReady: () => hidePlayerLoading(),
     });
     bilibiliPlayer = player;
     try {

@@ -70,6 +70,152 @@ function configuredCurtainPercent(value) {
   return Math.round(Math.max(0, Math.min(100, percent)) * 100) / 100;
 }
 
+function configuredCurtainCorner(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { width: 0, height: 0 };
+  }
+  return {
+    width: configuredCurtainPercent(value.width),
+    height: configuredCurtainPercent(value.height),
+  };
+}
+
+function configuredCurtain(value, legacyTop, legacyBottom) {
+  if (value !== undefined) {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return {
+        top: configuredCurtainPercent(value.top),
+        bottom: configuredCurtainPercent(value.bottom),
+        topLeft: configuredCurtainCorner(value.topLeft),
+        topRight: configuredCurtainCorner(value.topRight),
+        bottomLeft: configuredCurtainCorner(value.bottomLeft),
+        bottomRight: configuredCurtainCorner(value.bottomRight),
+      };
+    }
+    if (typeof value === 'number' || typeof value === 'string') {
+      return {
+        top: configuredCurtainPercent(value),
+        bottom: 0,
+        topLeft: { width: 0, height: 0 },
+        topRight: { width: 0, height: 0 },
+        bottomLeft: { width: 0, height: 0 },
+        bottomRight: { width: 0, height: 0 },
+      };
+    }
+    return {
+      top: 0,
+      bottom: 0,
+      topLeft: { width: 0, height: 0 },
+      topRight: { width: 0, height: 0 },
+      bottomLeft: { width: 0, height: 0 },
+      bottomRight: { width: 0, height: 0 },
+    };
+  }
+  if (legacyTop !== undefined || legacyBottom !== undefined) {
+    return {
+      top: configuredCurtainPercent(legacyTop),
+      bottom: configuredCurtainPercent(legacyBottom),
+      topLeft: { width: 0, height: 0 },
+      topRight: { width: 0, height: 0 },
+      bottomLeft: { width: 0, height: 0 },
+      bottomRight: { width: 0, height: 0 },
+    };
+  }
+  return {
+    top: 0,
+    bottom: 0,
+    topLeft: { width: 0, height: 0 },
+    topRight: { width: 0, height: 0 },
+    bottomLeft: { width: 0, height: 0 },
+    bottomRight: { width: 0, height: 0 },
+  };
+}
+
+export function curtainHasMasks(curtain) {
+  return Number(curtain?.top) > 0
+    || Number(curtain?.bottom) > 0
+    || ['topLeft', 'topRight', 'bottomLeft', 'bottomRight']
+      .some((corner) => Number(curtain?.[corner]?.width) > 0
+        && Number(curtain?.[corner]?.height) > 0);
+}
+
+function fittedCurtainSizes(first, second, limit) {
+  const total = first + second;
+  if (total <= limit || total <= 0) return [first, second];
+  const scale = limit / total;
+  return [first * scale, second * scale];
+}
+
+export function curtainClipPath(curtain) {
+  const top = Math.max(0, Math.min(100, Number(curtain?.top) || 0));
+  const bottom = Math.max(0, Math.min(100 - top, Number(curtain?.bottom) || 0));
+  const height = Math.max(0, 100 - top - bottom);
+  const [topLeftWidth, topRightWidth] = fittedCurtainSizes(
+    Math.max(0, Number(curtain?.topLeft?.width) || 0),
+    Math.max(0, Number(curtain?.topRight?.width) || 0),
+    100,
+  );
+  const [bottomLeftWidth, bottomRightWidth] = fittedCurtainSizes(
+    Math.max(0, Number(curtain?.bottomLeft?.width) || 0),
+    Math.max(0, Number(curtain?.bottomRight?.width) || 0),
+    100,
+  );
+  const [topLeftHeight, bottomLeftHeight] = fittedCurtainSizes(
+    Math.max(0, Number(curtain?.topLeft?.height) || 0),
+    Math.max(0, Number(curtain?.bottomLeft?.height) || 0),
+    height,
+  );
+  const [topRightHeight, bottomRightHeight] = fittedCurtainSizes(
+    Math.max(0, Number(curtain?.topRight?.height) || 0),
+    Math.max(0, Number(curtain?.bottomRight?.height) || 0),
+    height,
+  );
+  if (height <= 0) return 'inset(50%)';
+  const yTop = top;
+  const yBottom = 100 - bottom;
+  const points = [
+    [topLeftWidth, yTop],
+    [100 - topRightWidth, yTop],
+  ];
+  if (topRightHeight > 0) {
+    points.push([100 - topRightWidth, yTop + topRightHeight], [100, yTop + topRightHeight]);
+  } else {
+    points.push([100, yTop]);
+  }
+  if (bottomRightHeight > 0) {
+    points.push(
+      [100, yBottom - bottomRightHeight],
+      [100 - bottomRightWidth, yBottom - bottomRightHeight],
+      [100 - bottomRightWidth, yBottom],
+    );
+  } else {
+    points.push([100, yBottom]);
+  }
+  if (bottomLeftHeight > 0) {
+    points.push(
+      [bottomLeftWidth, yBottom],
+      [bottomLeftWidth, yBottom - bottomLeftHeight],
+      [0, yBottom - bottomLeftHeight],
+    );
+  } else {
+    points.push([0, yBottom]);
+  }
+  if (topLeftHeight > 0) {
+    points.push([0, yTop + topLeftHeight], [topLeftWidth, yTop + topLeftHeight]);
+  } else {
+    points.push([0, yTop]);
+  }
+  const unique = points.filter((point, index) => {
+    const previous = points[index - 1];
+    return !previous || point[0] !== previous[0] || point[1] !== previous[1];
+  });
+  if (unique.length > 1
+    && unique[0][0] === unique[unique.length - 1][0]
+    && unique[0][1] === unique[unique.length - 1][1]) unique.pop();
+  const round = (value) => Math.round(value * 100) / 100;
+  return `polygon(${unique.map(([x, y]) => `${round(x)}% ${round(y)}%`).join(', ')})`;
+}
+
 function configuredLightsOnSeconds(value) {
   if (value === null || value === undefined || String(value).trim() === '') return null;
   if (Number.isFinite(Number(value))) return Math.max(0, Number(value));
@@ -134,8 +280,7 @@ export function expandSources(config) {
         title,
         itemTitle,
         keywords: configuredKeywords(combined.keywords),
-        topCurtainPercent: configuredCurtainPercent(combined.topCurtain),
-        bottomCurtainPercent: configuredCurtainPercent(combined.bottomCurtain),
+        curtain: configuredCurtain(combined.curtain, combined.topCurtain, combined.bottomCurtain),
         lightsOnSeconds: configuredLightsOnSeconds(combined.lightsOnTime),
         collection,
         collectionId,
@@ -185,12 +330,16 @@ export class BilibiliPlayer {
     onStateChange = null,
     onEdge = null,
     onScreenLight = null,
+    onPreviewFrame = null,
+    onVideoReady = null,
   }) {
     this.mount = mount;
     this.configUrl = configUrl;
     this.onStateChange = onStateChange;
     this.onEdge = onEdge;
     this.onScreenLight = onScreenLight;
+    this.onPreviewFrame = onPreviewFrame;
+    this.onVideoReady = onVideoReady;
     this.webview = null;
     this.domReady = false;
     this.guestReady = false;
@@ -203,6 +352,7 @@ export class BilibiliPlayer {
     this.preferredQuality = 80;
     this.volumePreference = 1;
     this.mutedPreference = false;
+    this.previewCaptureActive = false;
     this.bilibiliLoggedIn = false;
     this.qualityAutoRetryKey = '';
     this.autoplay = false;
@@ -352,6 +502,7 @@ export class BilibiliPlayer {
     const webview = document.createElement('webview');
     webview.className = 'cinema-bilibili-webview';
     webview.style.opacity = '0';
+    webview.style.visibility = 'hidden';
     webview.setAttribute('partition', 'persist:cinema-bilibili');
     webview.setAttribute('allowpopups', 'false');
     webview.addEventListener('dom-ready', () => {
@@ -387,6 +538,10 @@ export class BilibiliPlayer {
       this.onScreenLight?.({ enabled: false, error: payload.message || '视频采光不可用' });
       return;
     }
+    if (payload.type === 'preview-frame') {
+      this.onPreviewFrame?.(payload);
+      return;
+    }
     if (payload.type === 'ready') {
       this.guestReady = true;
       this.guestReadyLatencyMs = this.loadStartedAt > 0
@@ -412,14 +567,18 @@ export class BilibiliPlayer {
       return;
     }
     if (payload.type === 'video-ready') {
+      const playbackId = Number(payload.playbackId);
+      if (Number.isFinite(playbackId) && playbackId !== this.sourceIndex + 1) return;
       this.frameReady = true;
       this.persistenceReady = true;
       this.readyLatencyMs = this.loadStartedAt > 0
         ? Math.round(performance.now() - this.loadStartedAt)
         : null;
+      this.onVideoReady?.(payload, this.currentSource);
       requestAnimationFrame(() => requestAnimationFrame(() => {
         if (this.webview) {
           this.webview.style.opacity = '1';
+          this.webview.style.visibility = 'visible';
           globalThis.cinemaDesktop?.signalVideoReady?.();
         }
       }));
@@ -533,7 +692,10 @@ export class BilibiliPlayer {
     this.domReadyLatencyMs = null;
     this.guestReadyLatencyMs = null;
     this.videoAttachedLatencyMs = null;
-    if (this.webview) this.webview.style.opacity = '0';
+    if (this.webview) {
+      this.webview.style.opacity = '0';
+      this.webview.style.visibility = 'hidden';
+    }
     this.pendingCommands = [];
     this.startApplied = false;
     this.resumeSeconds = Math.max(
@@ -580,7 +742,22 @@ export class BilibiliPlayer {
       requestQuality: !local && (this.bilibiliLoggedIn || this.preferredQuality <= 32),
       volume: this.volumePreference,
       muted: this.mutedPreference,
+      previewCapture: this.previewCaptureActive,
     });
+  }
+
+  startPreviewCapture() {
+    if (this.previewCaptureActive) return false;
+    this.previewCaptureActive = true;
+    this.send({ type: 'preview-capture-start' });
+    return true;
+  }
+
+  stopPreviewCapture() {
+    if (!this.previewCaptureActive) return false;
+    this.previewCaptureActive = false;
+    this.send({ type: 'preview-capture-stop' });
+    return true;
   }
 
   setLoginState(loggedIn) {
@@ -610,7 +787,10 @@ export class BilibiliPlayer {
     this.domReadyLatencyMs = null;
     this.guestReadyLatencyMs = null;
     this.videoAttachedLatencyMs = null;
-    if (this.webview) this.webview.style.opacity = '0';
+    if (this.webview) {
+      this.webview.style.opacity = '0';
+      this.webview.style.visibility = 'hidden';
+    }
     this.pendingCommands = [];
     this.publishState({
       ...this.state,

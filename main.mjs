@@ -1369,6 +1369,26 @@ async function runSmokeTest(window) {
             .map((option) => option.quality),
         };
       })(${JSON.stringify(bilibiliLoggedIn)})`);
+      const previewCapture = await window.webContents.executeJavaScript(`(async () => {
+        const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
+        const svg = document.querySelector('.map__svg');
+        const seat = document.querySelector('.map__seat:not(.is-taken)');
+        if (!svg || !seat) return { started: false, stopped: false };
+        seat.dispatchEvent(new PointerEvent('pointerover', {
+          bubbles: true,
+          pointerType: 'mouse',
+        }));
+        await wait(1400);
+        const stats = { ...window.cinemaPreviewStats };
+        const started = window.cinemaPlayer.previewCaptureActive === true;
+        svg.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse' }));
+        await wait(250);
+        return {
+          started,
+          stopped: window.cinemaPlayer.previewCaptureActive === false,
+          ...stats,
+        };
+      })()`);
       const framesBeforeLightingCheck = await window.webContents.executeJavaScript(
         'window.cinemaScreenLightingStats.frameCount',
       );
@@ -1752,13 +1772,13 @@ async function runSmokeTest(window) {
         curtainOff,
       };
       const curtainTopPercent = Number.parseFloat(
-        keyboardState.curtainOn.clip.match(/inset\(([\d.]+)%/)?.[1] || '',
+        keyboardState.curtainOn.clip.match(/polygon\(\s*[\d.]+%\s+([\d.]+)%/)?.[1] || '',
       );
       const curtainUpPercent = Number.parseFloat(
-        keyboardState.curtainUp.clip.match(/inset\(([\d.]+)%/)?.[1] || '',
+        keyboardState.curtainUp.clip.match(/polygon\(\s*[\d.]+%\s+([\d.]+)%/)?.[1] || '',
       );
       const curtainDownPercent = Number.parseFloat(
-        keyboardState.curtainDown.clip.match(/inset\(([\d.]+)%/)?.[1] || '',
+        keyboardState.curtainDown.clip.match(/polygon\(\s*[\d.]+%\s+([\d.]+)%/)?.[1] || '',
       );
       await window.webContents.executeJavaScript('window.cinemaPlayer.pause()');
       await new Promise((resolveWait) => setTimeout(resolveWait, 450));
@@ -1787,7 +1807,8 @@ async function runSmokeTest(window) {
         };
         const waitForVisible = async () => {
           for (let attempt = 0; attempt < 20; attempt++) {
-            if (Number(getComputedStyle(webview).opacity) === 1) return true;
+            const style = getComputedStyle(webview);
+            if (Number(style.opacity) === 1 && style.visibility === 'visible') return true;
             await wait(50);
           }
           return false;
@@ -1797,11 +1818,25 @@ async function runSmokeTest(window) {
         await wait(250);
         const switchVolumeBefore = window.cinemaPlayer.debugState().volume;
         document.querySelector('.dock__next').click();
-        const nextHiddenImmediately = Number(getComputedStyle(webview).opacity) === 0;
+        const nextHiddenStyle = getComputedStyle(webview);
+        const nextHiddenImmediately = Number(nextHiddenStyle.opacity) === 0
+          && nextHiddenStyle.visibility === 'hidden';
+        const nextLoading = document.querySelector('.cinema-screen-loading');
+        const nextLoadingVisibleImmediately = nextLoading.classList.contains('is-visible');
+        const nextLoadingTitleElement = nextLoading.querySelector('.cinema-screen-loading__title');
+        const nextLoadingTitle = nextLoadingTitleElement?.textContent || '';
+        const nextLoadingTitleFits = Boolean(nextLoadingTitleElement
+          && nextLoadingTitleElement.scrollWidth <= nextLoadingTitleElement.clientWidth + 1);
+        const nextLoadingWidthRatio = nextLoadingTitleElement
+          ? nextLoadingTitleElement.offsetWidth
+            / document.querySelector('.cinema-screen-surface').offsetWidth
+          : 0;
         const nextState = await waitForSource(1);
         const nextVisibleAfterReady = await waitForVisible();
         document.querySelector('.dock__previous').click();
-        const previousHiddenImmediately = Number(getComputedStyle(webview).opacity) === 0;
+        const previousHiddenStyle = getComputedStyle(webview);
+        const previousHiddenImmediately = Number(previousHiddenStyle.opacity) === 0
+          && previousHiddenStyle.visibility === 'hidden';
         const previousState = await waitForSource(0);
         const previousVisibleAfterReady = await waitForVisible();
         window.cinemaPlayer.setVolume(1);
@@ -1810,6 +1845,13 @@ async function runSmokeTest(window) {
           nextIndex: nextState.sourceIndex,
           previousIndex: previousState.sourceIndex,
           nextHiddenImmediately,
+          nextLoadingVisibleImmediately,
+          nextLoadingTitle,
+          nextLoadingTitleFits,
+          nextLoadingWidthRatio,
+          nextLoadingHiddenAfterReady: nextLoading.hidden
+            && !nextLoading.classList.contains('is-visible'),
+          nextSourceTitle: nextState.sourceTitle,
           previousHiddenImmediately,
           nextVisibleAfterReady,
           previousVisibleAfterReady,
@@ -1839,11 +1881,12 @@ async function runSmokeTest(window) {
             break;
           }
         }
+        const style = getComputedStyle(document.querySelector('.cinema-bilibili-webview'));
         return {
           before,
           after,
           frameReady: player.frameReady,
-          visible: Number(getComputedStyle(document.querySelector('.cinema-bilibili-webview')).opacity) === 1,
+          visible: Number(style.opacity) === 1 && style.visibility === 'visible',
         };
       })()`);
       if (persistenceSmoke) {
@@ -1944,6 +1987,9 @@ async function runSmokeTest(window) {
         && screenLightingAfterPlayback.enabled
         && screenLightingAfterPlayback.frames >= framesBeforeLightingCheck + 2
         && screenLightingAfterPlayback.appliedFrames > 0
+        && previewCapture.applied > 0
+        && previewCapture.width === 320 && previewCapture.height === 180
+        && previewCapture.started && previewCapture.stopped
         && !screenLightingAfterPlayback.has4DButton
         && !screenLightingAfterPlayback.hasEffectsLayer
         && removedEffectShortcutPrevented.length === 0
@@ -2050,6 +2096,11 @@ async function runSmokeTest(window) {
         && Math.abs(episodeNavigation.previousVolume - 0.37) < 0.01
         && autoNext.before === 0 && autoNext.after === 1
         && autoNext.frameReady && autoNext.visible
+        && episodeNavigation.nextLoadingVisibleImmediately
+        && episodeNavigation.nextLoadingTitle === episodeNavigation.nextSourceTitle
+        && episodeNavigation.nextLoadingTitleFits
+        && Math.abs(episodeNavigation.nextLoadingWidthRatio - 0.9) < 0.02
+        && episodeNavigation.nextLoadingHiddenAfterReady
         && houseLighting.playing === 1 && houseLighting.paused === 0
         && houseLighting.ended === 0 && houseLighting.betweenEpisodes === 0
         && seatedView.ok && seatedView.visible && standView.ok
@@ -2075,21 +2126,24 @@ async function runSmokeTest(window) {
         && keyboardState.spacePausedRestored === keyboardState.spacePausedBefore
         && keyboardState.fullScreenEntered && keyboardState.fullScreenExited
         && keyboardState.curtainClosed.classOff && keyboardState.curtainClosed.dataOff
-        && keyboardState.curtainClosed.height === 10 && keyboardState.curtainClosed.bottom === 0
-        && !keyboardState.curtainClosed.clip.includes('10%')
+        && keyboardState.curtainClosed.height === keyboardState.curtainOn.height
+        && keyboardState.curtainClosed.bottom === keyboardState.curtainOn.bottom
+        && !keyboardState.curtainClosed.clip.includes('polygon(')
         && keyboardState.curtainOn.classOn && keyboardState.curtainOn.dataOn
         && Number.isFinite(curtainTopPercent)
-        && Math.abs(curtainTopPercent - 10) < 0.6
-        && keyboardState.curtainOn.height === 10
-        && keyboardState.curtainOn.bottom === 0
-        && keyboardState.curtainUp.height === 9
+        && Math.abs(curtainTopPercent - keyboardState.curtainOn.height) < 0.2
+        && keyboardState.curtainUp.height === (
+          keyboardState.curtainOn.height > 0
+            ? Math.max(1, keyboardState.curtainOn.height - 1)
+            : 0
+        )
         && Number.isFinite(curtainUpPercent)
-        && Math.abs(curtainUpPercent - 9) < 0.2
-        && keyboardState.curtainDown.height === 10
+        && Math.abs(curtainUpPercent - keyboardState.curtainUp.height) < 0.2
+        && keyboardState.curtainDown.height === keyboardState.curtainOn.height
         && Number.isFinite(curtainDownPercent)
-        && Math.abs(curtainDownPercent - 10) < 0.2
+        && Math.abs(curtainDownPercent - keyboardState.curtainDown.height) < 0.2
         && keyboardState.curtainOff.classOff && keyboardState.curtainOff.dataOff
-        && !keyboardState.curtainOff.clip.includes('10%');
+        && !keyboardState.curtainOff.clip.includes('polygon(');
       console.log(JSON.stringify({
         ok,
         screenshot,
@@ -2121,6 +2175,7 @@ async function runSmokeTest(window) {
         popoverState,
         hotUpdate,
         qualityProbe,
+        previewCapture,
         screenLightingAfterPlayback,
         removedEffectShortcutPrevented,
         seatedView,

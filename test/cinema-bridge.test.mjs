@@ -17,6 +17,8 @@ import {
   pickRandomFreeSeat,
 } from '../js/audience-directory.js';
 import {
+  curtainHasMasks,
+  curtainClipPath,
   cyclicPlaylistTail,
   expandSources,
   hasReachedLightsOnTime,
@@ -70,49 +72,74 @@ test('video config expands local collections without changing Bilibili entries',
   assert.deepEqual(sources.slice(1).map((source) => source.sort), [10000, 10001]);
 });
 
-test('video config applies inherited and per-entry top and bottom curtains', () => {
+test('video config applies inherited curtains and keeps unconfigured videos closed', () => {
   const sources = expandSources({
     sources: [
       {
         title: '继承黑幕',
         url: 'https://www.bilibili.com/video/BV1CURTAIN1',
         sort: 10,
-        topCurtain: '12%',
-        bottomCurtain: '3%',
+        curtain: {
+          top: 12.25,
+          bottom: 3.5,
+          bottomLeft: { width: 4.5, height: 2.25 },
+        },
         items: [
           { page: 1, sort: 11 },
-          { page: 2, sort: 12, topCurtain: 0, bottomCurtain: '1.5%' },
+          {
+            page: 2,
+            sort: 12,
+            curtain: {
+              top: 0,
+              bottom: 1.75,
+              bottomRight: { width: 6.25, height: 2.5 },
+            },
+          },
         ],
       },
       {
-        title: '默认关闭',
+        title: '默认顶部',
         url: 'https://www.bilibili.com/video/BV1CURTAIN2',
         sort: 20,
       },
       {
-        title: '数值黑幕',
+        title: '旧字段兼容',
         url: 'https://www.bilibili.com/video/BV1CURTAIN3',
         sort: 30,
         topCurtain: 7.5,
       },
       {
-        title: '空值关闭',
+        title: '空对象关闭',
         url: 'https://www.bilibili.com/video/BV1CURTAIN4',
         sort: 40,
-        topCurtain: '0%',
-        bottomCurtain: '2.5%',
+        curtain: {},
       },
     ],
   });
 
   assert.deepEqual(
-    sources.map((source) => source.topCurtainPercent),
-    [12, 0, 0, 7.5, 0],
+    sources.map((source) => source.curtain.top),
+    [12.25, 0, 0, 7.5, 0],
   );
   assert.deepEqual(
-    sources.map((source) => source.bottomCurtainPercent),
-    [3, 1.5, 0, 0, 2.5],
+    sources.map((source) => source.curtain.bottom),
+    [3.5, 1.75, 0, 0, 0],
   );
+  assert.deepEqual(sources[0].curtain.bottomLeft, { width: 4.5, height: 2.25 });
+  assert.deepEqual(sources[1].curtain.bottomRight, { width: 6.25, height: 2.5 });
+  assert.equal(curtainHasMasks(sources[0].curtain), true);
+  assert.equal(curtainHasMasks(sources[2].curtain), false);
+});
+
+test('curtain clip path supports bottom corner rectangles', () => {
+  assert.equal(curtainClipPath({
+    top: 0,
+    bottom: 0,
+    topLeft: { width: 0, height: 0 },
+    topRight: { width: 0, height: 0 },
+    bottomLeft: { width: 18, height: 12 },
+    bottomRight: { width: 18, height: 12 },
+  }), 'polygon(0% 0%, 100% 0%, 100% 88%, 82% 88%, 82% 100%, 18% 100%, 18% 88%, 0% 88%)');
 });
 
 test('video config applies a source-scoped lights-on time', () => {

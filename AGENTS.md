@@ -57,10 +57,16 @@ Notes for coding agents working on this repo. Read [README.md](README.md) first 
 - Materials are `MeshBasicNodeMaterial`s whose colour is `albedo × lightAt(position, normal)`. There are no three.js lights. A new surface in the room should use `lit()` so the film and house lights reach it.
 - The camera is `rig.position` plus `rig.direction`, with offsets added in `rig.update`: pointer head turn (seated only), drag and tilt. Moves are `rig.flyTo(seat)`: one cubic curve lifted over the seat backs, the gaze held on the screen. With reduced motion, moves crossfade instead.
 - The preview window is drawn into the rendered scene only while a seat preview is active. Its composite pipeline is warmed once behind the loader. The HTML element is just an empty frame; keep it free of `backdrop-filter`, or the preview gets blurred.
+- Seat previews temporarily use a 320x180 video frame sampled by the guest at about 6 FPS.
+  Capture starts on pointer-over and stops on pointer-leave; the main WebGL screen stays hidden.
 - In Electron, the WebGL screen is hidden and a CSS3D surface at the same screen transform
   hosts the B站 WebView. The guest preload removes all player chrome; HUD commands must go
   through `window.cinemaPlayer`, never by attaching controls to the guest page. The CSS3D
   transform is recomputed only after camera, FOV, or viewport changes.
+- Between already-initialized videos, the CSS3D screen shows a static black `下一场` card
+  with the next full title until `frameReady`; avoid spinner or progress UI there. The host
+  WebView uses both opacity and visibility hiding, and the guest body stays hidden until its
+  video has valid dimensions.
 - The guest preload samples the B站 video into an 8x3 RGB grid at up to 12.5 FPS and sends the
   tiny numeric grid to the renderer. `Film` turns it into the same light patches used by
   `charge.mp4`. A low-rate `capturePage()` path remains only as a fallback. Page mutations
@@ -112,8 +118,9 @@ Notes for coding agents working on this repo. Read [README.md](README.md) first 
 - `main.mjs` owns Electron keyboard handling so shortcuts also work while the B站 WebView
   has focus: `Ctrl+H` and arrows for seek/volume. Player buttons and range controls intentionally
   suppress focus outlines. The production window maximizes before it is shown.
-- `Ctrl+Y` toggles the configured top and bottom black curtains on the CSS3D screen surface,
-  revealing the black screen backing without moving the video.
+- `Ctrl+Y` toggles the configured `curtain` clip path on the CSS3D screen surface, revealing
+  the black screen backing without moving the video. Unconfigured videos start closed and use
+  a temporary top 10% curtain only when `Ctrl+Y` opens one.
 
 ## Style
 

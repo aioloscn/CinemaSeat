@@ -34,9 +34,8 @@ A new take on the 2016 [Cinema Seat Preview Experiment](https://github.com/codro
 - Space is ignored while a player control has keyboard focus, so it never re-triggers the last clicked button.
 - Electron opens maximized. `Ctrl+H` toggles native fullscreen, left/right seek by 5 seconds,
   and up/down adjust volume by 10% without showing a player-side volume overlay.
-- `Ctrl+Y` closes or opens both the top and bottom black curtains configured for the current
-  video. While they are open, `Ctrl+Up` shortens the top curtain by 1%, and `Ctrl+Down`
-  extends it by 1%.
+- `Ctrl+Y` closes or opens the black curtain shape configured for the current video. While
+  it is open, `Ctrl+Up` shortens the top curtain by 1%, and `Ctrl+Down` extends it by 1%.
 - `Ctrl+N` toggles the optional NPC test audience.
 - On the map, Tab in, then use the arrow keys and Enter.
 
@@ -61,11 +60,12 @@ Video sources are read from `videos.json`. It supports flat B站 video entries a
 An optional `keywords` field can hold same-title disambiguation terms as an array (or a
 comma-separated string); collection-level keywords are inherited by every item. The AI
 anchor bridge receives the current entry's keywords with the playback snapshot.
-Optional `topCurtain` and `bottomCurtain` fields set fixed black coverage above and below
-the video as percentages. For example, `"topCurtain": "10%"` and
-`"bottomCurtain": "5%"`; numbers such as `10` and `5` also work. They are inherited by
-collection items. Omitting a field, leaving it empty or setting `"0%"` adds no coverage on
-that edge. `Ctrl+Y` closes or opens both configured black curtains together.
+An optional `curtain` object defines full top/bottom coverage and optional corner rectangles.
+For example, `"curtain": {"top":10,"bottom":2.5,"bottomLeft":{"width":18,"height":12}}`.
+All values are percentages and may be decimal numbers. Corner widths and heights are
+percentages of the screen. Collection items inherit the whole object. A video with no
+configured curtain starts with no black coverage. Pressing `Ctrl+Y` on such a video opens a
+temporary 10% top curtain; configured videos use their configured shape.
 An optional `lightsOnTime` field raises the house lights when the video reaches that media
 time and keeps them on for the rest of that entry, for example `"lightsOnTime": "1:52:00"`.
 It uses the same timeline as `start` and `end` and is inherited by collection items.
@@ -80,6 +80,11 @@ External screen lighting is sampled inside the guest WebView at up to 12.5 FPS a
 RGB grid, so wall/seat reflections react to the picture without reading back full video frames.
 The room renders at 20 FPS while idle and 60 FPS while the camera or a preview is moving; the
 WebView video keeps its own frame rate.
+Hovering a seat map entry starts a preview-only 320x180 video capture at about 6 FPS. The
+captured frame is mapped onto the preview room's screen; capture stops when the pointer leaves.
+When switching after a video has already loaded, the screen shows a static black `下一场`
+card with the next title until the new video is ready. The host WebView and guest page stay
+hidden until a valid video frame exists, so the B站 page itself is never revealed.
 
 ## AI anchor bridge
 

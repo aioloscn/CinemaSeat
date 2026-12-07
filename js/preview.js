@@ -3,20 +3,39 @@ import { Fn, uniform, vec2, vec4, texture, screenUV, screenSize, mix, smoothstep
 import { seatedEye } from './layout.js';
 import { LOOK_AT } from './rig.js';
 
+const PREVIEW_FRAME_WIDTH = 320;
+const PREVIEW_FRAME_HEIGHT = 180;
+
 // "The view from this seat": while you point at a seat on the map, the room is also rendered
 // from that seat into a small image, drawn into the map's preview window (an empty, framed
 // element in the HTML) as part of the final picture.
 export class SeatPreview {
-  constructor(renderer, scene, element) {
+  constructor(renderer, scene, element, { screen = null } = {}) {
     this.renderer = renderer;
     this.scene = scene;
     this.element = element;
+    this.screen = screen;
     this.camera = new THREE.PerspectiveCamera(34, 2.39, 0.05, 120);
     this.target = new THREE.RenderTarget(16, 16, { type: THREE.HalfFloatType });
     this.rect = uniform(new THREE.Vector4(0, 0, 0, 0));
     this.opacity = uniform(0);
     this.seat = null;
     this.tween = null;
+    this.videoFrameReady = false;
+    this.videoTexture = new THREE.DataTexture(
+      new Uint8Array(PREVIEW_FRAME_WIDTH * PREVIEW_FRAME_HEIGHT * 4),
+      PREVIEW_FRAME_WIDTH,
+      PREVIEW_FRAME_HEIGHT,
+      THREE.RGBAFormat,
+      THREE.UnsignedByteType,
+    );
+    this.videoTexture.colorSpace = THREE.SRGBColorSpace;
+    this.videoTexture.flipY = true;
+    this.videoTexture.minFilter = THREE.LinearFilter;
+    this.videoTexture.magFilter = THREE.LinearFilter;
+    this.videoTexture.needsUpdate = true;
+    this.screenMaterial = new THREE.MeshBasicNodeMaterial();
+    this.screenMaterial.colorNode = texture(this.videoTexture).rgb;
   }
 
   show(seat) {
@@ -30,6 +49,23 @@ export class SeatPreview {
   hide() {
     this.tween?.kill();
     this.tween = gsap.to(this.opacity, { value: 0, duration: 0.2, onComplete: () => (this.seat = null) });
+  }
+
+  setVideoFrame(payload) {
+    const width = Math.max(1, Math.round(Number(payload?.width) || 0));
+    const height = Math.max(1, Math.round(Number(payload?.height) || 0));
+    if (width !== PREVIEW_FRAME_WIDTH || height !== PREVIEW_FRAME_HEIGHT) return false;
+    const source = payload?.pixels;
+    const data = source instanceof ArrayBuffer
+      ? new Uint8Array(source)
+      : ArrayBuffer.isView(source)
+        ? new Uint8Array(source.buffer, source.byteOffset, source.byteLength)
+        : null;
+    if (!data || data.byteLength !== width * height * 4) return false;
+    this.videoTexture.image.data.set(data);
+    this.videoTexture.needsUpdate = true;
+    this.videoFrameReady = true;
+    return true;
   }
 
   // Match the window's place and size on the page.
@@ -48,8 +84,21 @@ export class SeatPreview {
   render() {
     if (!this.seat || this.opacity.value < 0.001) return;
     this.renderer.setRenderTarget(this.target);
-    this.renderer.render(this.scene, this.camera);
-    this.renderer.setRenderTarget(null);
+    const originalVisible = this.screen?.visible;
+    const originalMaterial = this.screen?.material;
+    if (this.screen && this.videoFrameReady) {
+      this.screen.visible = true;
+      this.screen.material = this.screenMaterial;
+    }
+    try {
+      this.renderer.render(this.scene, this.camera);
+    } finally {
+      if (this.screen && this.videoFrameReady) {
+        this.screen.visible = originalVisible;
+        this.screen.material = originalMaterial;
+      }
+      this.renderer.setRenderTarget(null);
+    }
   }
 
   // The final picture, with the preview drawn into its rounded window.

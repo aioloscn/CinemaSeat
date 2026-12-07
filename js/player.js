@@ -2,6 +2,8 @@
 const DEFAULT_CONFIG_URL = './videos.json';
 const BVID_RE = /BV[0-9A-Za-z]+/;
 const LOCAL_QUALITY = 80;
+const MAX_KEYWORDS = 12;
+const MAX_KEYWORD_LENGTH = 40;
 const QUALITY_LABELS = new Map([
   [16, '360P'],
   [32, '480P'],
@@ -18,6 +20,16 @@ export function parseMediaTime(value) {
   return parts.reduce((total, part) => total * 60 + part, 0);
 }
 
+export function cyclicPlaylistTail(sources, currentIndex) {
+  const list = Array.isArray(sources) ? sources : [];
+  if (!list.length) return [];
+  const numericIndex = Math.trunc(Number(currentIndex));
+  const index = Number.isInteger(numericIndex)
+    ? ((numericIndex % list.length) + list.length) % list.length
+    : 0;
+  return [...list.slice(index + 1), ...list.slice(0, index)];
+}
+
 function bilibiliVideoId(source) {
   const requested = String(source?.bvid || '').match(BVID_RE)?.[0];
   if (requested) return requested;
@@ -26,6 +38,53 @@ function bilibiliVideoId(source) {
 
 function localVideoPath(source) {
   return String(source?.path || '').trim();
+}
+
+function configuredKeywords(value) {
+  const parts = Array.isArray(value)
+    ? value
+    : typeof value === 'string' ? value.split(/[,，;；\n]/) : [];
+  const seen = new Set();
+  const keywords = [];
+  for (const part of parts) {
+    const keyword = String(part || '')
+      .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, MAX_KEYWORD_LENGTH);
+    if (!keyword || seen.has(keyword)) continue;
+    seen.add(keyword);
+    keywords.push(keyword);
+    if (keywords.length >= MAX_KEYWORDS) break;
+  }
+  return keywords;
+}
+
+function configuredCurtainPercent(value) {
+  const text = typeof value === 'number'
+    ? String(value)
+    : typeof value === 'string' ? value.trim() : '';
+  if (!text) return 0;
+  const percent = Number.parseFloat(text.replace(/%$/, '').trim());
+  if (!Number.isFinite(percent)) return 0;
+  return Math.round(Math.max(0, Math.min(100, percent)) * 100) / 100;
+}
+
+function configuredLightsOnSeconds(value) {
+  if (value === null || value === undefined || String(value).trim() === '') return null;
+  if (Number.isFinite(Number(value))) return Math.max(0, Number(value));
+  const parts = String(value).trim().split(':').map(Number);
+  if (parts.length < 2 || parts.length > 3
+    || parts.some((part) => !Number.isFinite(part) || part < 0)) return null;
+  return parseMediaTime(value);
+}
+
+export function hasReachedLightsOnTime(source, currentTime) {
+  const cueSeconds = source?.lightsOnSeconds;
+  return cueSeconds !== null
+    && cueSeconds !== undefined
+    && Number.isFinite(Number(cueSeconds))
+    && Number(currentTime) >= Number(cueSeconds);
 }
 
 function sameSource(left, right) {
@@ -74,6 +133,10 @@ export function expandSources(config) {
         id: String(item?.id || raw.id || fallbackId),
         title,
         itemTitle,
+        keywords: configuredKeywords(combined.keywords),
+        topCurtainPercent: configuredCurtainPercent(combined.topCurtain),
+        bottomCurtainPercent: configuredCurtainPercent(combined.bottomCurtain),
+        lightsOnSeconds: configuredLightsOnSeconds(combined.lightsOnTime),
         collection,
         collectionId,
         collectionTitle: collection ? parentTitle || sourceLabel : '',
@@ -838,6 +901,7 @@ export class BilibiliPlayer {
       localPath: source.localPath || '',
       sourceIndex: this.sourceIndex,
       title: source.title,
+      keywords: source.keywords || [],
       positionSeconds: Math.max(
         Number(source.startSeconds) || 0,
         Math.floor(Number(this.state.currentTime) || 0),

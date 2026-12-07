@@ -16,7 +16,11 @@ import {
   audienceViewerKey,
   pickRandomFreeSeat,
 } from '../js/audience-directory.js';
-import { expandSources } from '../js/player.js';
+import {
+  cyclicPlaylistTail,
+  expandSources,
+  hasReachedLightsOnTime,
+} from '../js/player.js';
 
 test('video config expands local collections without changing Bilibili entries', () => {
   const sources = expandSources({
@@ -24,6 +28,7 @@ test('video config expands local collections without changing Bilibili entries',
       {
         title: '本地剧集',
         platform: 'local',
+        keywords: ['古装', '单元剧'],
         items: [
           {
             title: '第1集',
@@ -38,6 +43,7 @@ test('video config expands local collections without changing Bilibili entries',
             sort: 10001,
             start: '0:02:00',
             end: '0:45:20',
+            keywords: ['续集'],
           },
         ],
       },
@@ -45,19 +51,100 @@ test('video config expands local collections without changing Bilibili entries',
         title: 'B站视频',
         url: 'https://www.bilibili.com/video/BV1TEST123',
         sort: 10,
+        keywords: '同名电影, 1992，修复版',
       },
     ],
   });
 
   assert.equal(sources[0].platform, 'bilibili');
   assert.equal(sources[0].bvid, 'BV1TEST123');
+  assert.deepEqual(sources[0].keywords, ['同名电影', '1992', '修复版']);
   assert.equal(sources[1].platform, 'local');
   assert.equal(sources[1].collectionTitle, '本地剧集');
   assert.equal(sources[1].title, '本地剧集 · 第1集');
+  assert.deepEqual(sources[1].keywords, ['古装', '单元剧']);
+  assert.deepEqual(sources[2].keywords, ['续集']);
   assert.equal(sources[1].localPath, 'D:\\Videos\\第1集.mp4');
   assert.equal(sources[1].startSeconds, 120);
   assert.equal(sources[1].endSeconds, 2720);
   assert.deepEqual(sources.slice(1).map((source) => source.sort), [10000, 10001]);
+});
+
+test('video config applies inherited and per-entry top and bottom curtains', () => {
+  const sources = expandSources({
+    sources: [
+      {
+        title: '继承黑幕',
+        url: 'https://www.bilibili.com/video/BV1CURTAIN1',
+        sort: 10,
+        topCurtain: '12%',
+        bottomCurtain: '3%',
+        items: [
+          { page: 1, sort: 11 },
+          { page: 2, sort: 12, topCurtain: 0, bottomCurtain: '1.5%' },
+        ],
+      },
+      {
+        title: '默认关闭',
+        url: 'https://www.bilibili.com/video/BV1CURTAIN2',
+        sort: 20,
+      },
+      {
+        title: '数值黑幕',
+        url: 'https://www.bilibili.com/video/BV1CURTAIN3',
+        sort: 30,
+        topCurtain: 7.5,
+      },
+      {
+        title: '空值关闭',
+        url: 'https://www.bilibili.com/video/BV1CURTAIN4',
+        sort: 40,
+        topCurtain: '0%',
+        bottomCurtain: '2.5%',
+      },
+    ],
+  });
+
+  assert.deepEqual(
+    sources.map((source) => source.topCurtainPercent),
+    [12, 0, 0, 7.5, 0],
+  );
+  assert.deepEqual(
+    sources.map((source) => source.bottomCurtainPercent),
+    [3, 1.5, 0, 0, 2.5],
+  );
+});
+
+test('video config applies a source-scoped lights-on time', () => {
+  const sources = expandSources({
+    sources: [
+      {
+        title: '带开灯时间',
+        url: 'https://www.bilibili.com/video/BV1LIGHT001',
+        sort: 10,
+        lightsOnTime: '1:45:30',
+      },
+      {
+        title: '无开灯时间',
+        url: 'https://www.bilibili.com/video/BV1LIGHT002',
+        sort: 20,
+      },
+    ],
+  });
+
+  assert.equal(sources[0].lightsOnSeconds, 6330);
+  assert.equal(sources[1].lightsOnSeconds, null);
+  assert.equal(hasReachedLightsOnTime(sources[0], 6329), false);
+  assert.equal(hasReachedLightsOnTime(sources[0], 6330), true);
+  assert.equal(hasReachedLightsOnTime(sources[1], 7200), false);
+});
+
+test('upcoming playlist wraps from the final entry to the lowest sort', () => {
+  const sources = [{ sort: 10 }, { sort: 20 }, { sort: 30 }];
+
+  assert.deepEqual(cyclicPlaylistTail(sources, 0), [sources[1], sources[2]]);
+  assert.deepEqual(cyclicPlaylistTail(sources, 1), [sources[2], sources[0]]);
+  assert.deepEqual(cyclicPlaylistTail(sources, 2), [sources[0], sources[1]]);
 });
 
 test('audience labels use usernames and stable platform identities', () => {
@@ -119,6 +206,7 @@ test('snapshot server publishes fresh playback and normalized audience facts', a
     server.update({
       playback: {
         title: '跟踪',
+        keywords: ['港片', '跟踪', ' 港片 ', '杜琪峰'],
         progressSeconds: 125,
         durationSeconds: 9000,
         playing: true,
@@ -137,6 +225,7 @@ test('snapshot server publishes fresh playback and normalized audience facts', a
     assert.equal(snapshot.sourceId, 'cinema-seat');
     assert.equal(snapshot.sessionId, 'cinema-test');
     assert.equal(snapshot.playback.title, '跟踪');
+    assert.deepEqual(snapshot.playback.keywords, ['港片', '跟踪', '杜琪峰']);
     assert.equal(snapshot.audience.count, 2);
     assert.deepEqual(snapshot.audience.seated.map((seat) => seat.platform), ['douyin', 'bilibili']);
     assert.equal(snapshot.freshUntilMs, 16_000);

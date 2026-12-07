@@ -1632,13 +1632,38 @@ async function runSmokeTest(window) {
         isAutoRepeat: false,
       });
       await new Promise((resolveWait) => setTimeout(resolveWait, 250));
+      const curtainClosed = await window.webContents.executeJavaScript(`(() => {
+        const surface = document.querySelector('.cinema-screen-surface');
+        const view = document.querySelector('.cinema-screen-mount');
+        return {
+          classOff: !surface?.classList.contains('has-curtain'),
+          dataOff: surface?.dataset.curtain === '0',
+          height: Number(surface?.dataset.curtainHeight),
+          bottom: Number(surface?.dataset.curtainBottom),
+          clip: view ? getComputedStyle(view).clipPath : '',
+        };
+      })()`);
+      handleElectronPlayerInput({
+        preventDefault() {
+          electronInputPrevented = true;
+        },
+      }, {
+        type: 'keyDown',
+        key: 'y',
+        control: true,
+        alt: false,
+        meta: false,
+        isAutoRepeat: false,
+      });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 250));
       const curtainOn = await window.webContents.executeJavaScript(`(() => {
         const surface = document.querySelector('.cinema-screen-surface');
-        const view = document.querySelector('.cinema-bilibili-webview');
+        const view = document.querySelector('.cinema-screen-mount');
         return {
           classOn: surface?.classList.contains('has-curtain') || false,
           dataOn: surface?.dataset.curtain === '1',
           height: Number(surface?.dataset.curtainHeight),
+          bottom: Number(surface?.dataset.curtainBottom),
           clip: view ? getComputedStyle(view).clipPath : '',
         };
       })()`);
@@ -1657,7 +1682,7 @@ async function runSmokeTest(window) {
       await new Promise((resolveWait) => setTimeout(resolveWait, 300));
       const curtainUp = await window.webContents.executeJavaScript(`(() => {
         const surface = document.querySelector('.cinema-screen-surface');
-        const view = document.querySelector('.cinema-bilibili-webview');
+        const view = document.querySelector('.cinema-screen-mount');
         return {
           height: Number(surface?.dataset.curtainHeight),
           clip: view ? getComputedStyle(view).clipPath : '',
@@ -1678,7 +1703,7 @@ async function runSmokeTest(window) {
       await new Promise((resolveWait) => setTimeout(resolveWait, 300));
       const curtainDown = await window.webContents.executeJavaScript(`(() => {
         const surface = document.querySelector('.cinema-screen-surface');
-        const view = document.querySelector('.cinema-bilibili-webview');
+        const view = document.querySelector('.cinema-screen-mount');
         return {
           height: Number(surface?.dataset.curtainHeight),
           clip: view ? getComputedStyle(view).clipPath : '',
@@ -1699,7 +1724,7 @@ async function runSmokeTest(window) {
       await new Promise((resolveWait) => setTimeout(resolveWait, 250));
       const curtainOff = await window.webContents.executeJavaScript(`(() => {
         const surface = document.querySelector('.cinema-screen-surface');
-        const view = document.querySelector('.cinema-bilibili-webview');
+        const view = document.querySelector('.cinema-screen-mount');
         return {
           classOff: !surface?.classList.contains('has-curtain'),
           dataOff: surface?.dataset.curtain === '0',
@@ -1720,6 +1745,7 @@ async function runSmokeTest(window) {
         spacePausedRestored,
         fullScreenEntered,
         fullScreenExited,
+        curtainClosed,
         curtainOn,
         curtainUp,
         curtainDown,
@@ -2048,18 +2074,22 @@ async function runSmokeTest(window) {
         && keyboardState.spacePausedBefore !== keyboardState.spacePausedAfter
         && keyboardState.spacePausedRestored === keyboardState.spacePausedBefore
         && keyboardState.fullScreenEntered && keyboardState.fullScreenExited
+        && keyboardState.curtainClosed.classOff && keyboardState.curtainClosed.dataOff
+        && keyboardState.curtainClosed.height === 10 && keyboardState.curtainClosed.bottom === 0
+        && !keyboardState.curtainClosed.clip.includes('10%')
         && keyboardState.curtainOn.classOn && keyboardState.curtainOn.dataOn
         && Number.isFinite(curtainTopPercent)
-        && Math.abs(curtainTopPercent - 9) < 0.6
-        && keyboardState.curtainOn.height === 9
-        && keyboardState.curtainUp.height === 8
+        && Math.abs(curtainTopPercent - 10) < 0.6
+        && keyboardState.curtainOn.height === 10
+        && keyboardState.curtainOn.bottom === 0
+        && keyboardState.curtainUp.height === 9
         && Number.isFinite(curtainUpPercent)
-        && Math.abs(curtainUpPercent - 8) < 0.2
-        && keyboardState.curtainDown.height === 9
+        && Math.abs(curtainUpPercent - 9) < 0.2
+        && keyboardState.curtainDown.height === 10
         && Number.isFinite(curtainDownPercent)
-        && Math.abs(curtainDownPercent - 9) < 0.2
+        && Math.abs(curtainDownPercent - 10) < 0.2
         && keyboardState.curtainOff.classOff && keyboardState.curtainOff.dataOff
-        && !keyboardState.curtainOff.clip.includes('9%');
+        && !keyboardState.curtainOff.clip.includes('10%');
       console.log(JSON.stringify({
         ok,
         screenshot,

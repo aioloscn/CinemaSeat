@@ -4,46 +4,53 @@
     {
       "title": "唐人街探案1",
       "url": "https://www.bilibili.com/video/BV1B4L26NETe",
-      "sort": 10,
+      "topCurtain": "10%",
+      "sort": 9000,
       "start": "2:01:15",
-      "end": "4:12:31"
+      "end": "4:08:54"
     },
     {
       "id": "Project A",
       "title": "A计划",
       "url": "https://www.bilibili.com/video/BV1j2W76MEAJ",
-      "sort": 20,
+      "topCurtain": "10%",
+      "sort": 200,
       "start": "2:30:33",
       "end": "4:13:30"
     },
     {
       "title": "新警察故事",
       "url": "https://www.bilibili.com/video/BV1HKNGzvEVg",
-      "sort": 30,
+      "topCurtain": "10%",
+      "sort": 300,
       "end": "1:59:09"
     },
     {
+      "display": false,
       "title": "逃学威龙1",
       "url": "https://www.bilibili.com/video/BV1Cx3q6gEdp",
-      "sort": 40,
+      "sort": 401,
       "end": "1:39:02"
     },
     {
+      "display": false,
       "title": "逃学威龙2",
       "url": "https://www.bilibili.com/video/BV1mb3C6aEhK",
-      "sort": 50,
+      "sort": 501,
       "end": "1:35:57"
     },
     {
+      "display": false,
       "title": "鹿鼎记1",
       "url": "https://www.bilibili.com/video/BV16P5RzuEvV",
-      "sort": 51,
+      "sort": 511,
       "end": "1:46:57"
     },
     {
+      "display": false,
       "title": "鹿鼎记2",
       "url": "https://www.bilibili.com/video/BV11KLczwEcZ",
-      "sort": 52,
+      "sort": 521,
       "end": "1:34:23"
     },
     {
@@ -57,53 +64,95 @@
       "display": true,
       "title": "泰囧",
       "url": "https://www.bilibili.com/video/BV1V88G6KEdN",
-      "sort": 70,
+      "topCurtain": "10%",
+      "sort": 1600,
       "end": "1:41:00"
     },
     {
       "display": true,
       "title": "心花路放",
       "url": "https://www.bilibili.com/video/BV186bHziE5H",
-      "sort": 80,
+      "sort": 801,
       "end": "1:51:26"
+    },
+    {
+      "title": "疯狂的石头",
+      "url": "https://www.bilibili.com/video/BV1PNgozkECn",
+      "topCurtain": "10%",
+      "sort": 802,
+      "end": "1:42:06"
     },
     {
       "display": true,
       "title": "烈日灼心",
       "url": "https://www.bilibili.com/video/BV1Ws411R717",
       "items": [
-        { "page": 1, "title": "上", "sort": 90 },
-        { "page": 2, "title": "下", "sort": 100 }
+        { "page": 1, "title": "上", "sort": 700 },
+        { "page": 2, "title": "下", "sort": 701 }
       ]
     },
     {
+      "display": false,
       "title": "赌侠",
       "url": "https://www.bilibili.com/video/BV1SrEGzmEPj",
-      "sort": 110,
+      "sort": 560,
       "start": "00:00:15",
       "end": "1:43:17"
     },
     {
+      "title": "寄生虫",
+      "url": "https://www.bilibili.com/video/BV1hjMmzxE9k",
+      "topCurtain": "10%",
+      "sort": 1500,
+      "end": "2:06:46"
+    },
+    {
       "title": "釜山行",
       "url": "https://www.bilibili.com/video/BV1tYs86bEM9",
-      "sort": 120,
+      "sort": 1120,
       "end": "1:53:21"
     },
     {
       "title": "误杀瞒天记",
       "url": "https://www.bilibili.com/video/BV1EzDiBFEdX",
-      "sort": 130,
+      "topCurtain": "10%",
+      "bottomCurtain": "12%",
+      "sort": 170,
       "end": "2:37:06"
     },
     {
       "title": "调音师",
       "url": "https://www.bilibili.com/video/BV1ayJwzfExc",
+      "keywords": ["印度2018年的悬疑电影"],
+      "topCurtain": "10%",
       "sort": 140,
       "start": "00:00:07",
       "end": "2:07:34"
     },
     {
+      "title": "天才枪手",
+      "keywords": ["2017年的泰国电影"],
+      "url": "https://www.bilibili.com/video/BV15ygY6mErr",
+      "topCurtain": "10%",
+      "sort": 190,
+      "start": "0:00:45",
+      "end": "2:04:06"
+    },
+    {
+      "display": false,
+      "title": "坠落",
+      "keywords": ["2022年惊悚冒险电影"],
+      "url": "https://www.bilibili.com/video/BV1g4JQ6LEwd",
+      "topCurtain": "9.1%",
+      "bottomCurtain": "5.1%",
+      "sort": 195,
+      "start": "0:00:55",
+      "end": "1:42:59",
+      "lightsOnTime": "1:42:37"
+    },
+    {
       "title": "少年包青天",
+      "keywords": ["第一部", "第31-34集是一个单元，其他6集一个单元"],
       "platform": "local",
       "items": [
         { "title": "第1集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第1集.mp4", "sort": 10000, "start": "0:02:00", "end": "0:44:21" },
@@ -116,7 +165,36 @@
         { "title": "第8集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第8集.mp4", "sort": 10007, "start": "0:02:00", "end": "0:44:09" },
         { "title": "第9集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第9集.mp4", "sort": 10008, "start": "0:02:00", "end": "0:45:25" },
         { "title": "第10集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第10集.mp4", "sort": 10009, "start": "0:02:00", "end": "0:44:50" },
-        { "title": "第11集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第11集.mp4", "sort": 10010, "start": "0:02:00", "end": "0:45:11" }
+        { "title": "第11集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第11集.mp4", "sort": 10010, "start": "0:02:00", "end": "0:45:11" },
+        { "title": "第12集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第12集.mp4", "sort": 10011, "start": "0:02:00", "end": "0:44:35" },
+        { "title": "第13集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第13集.mp4", "sort": 10012, "start": "0:02:00", "end": "0:45:08" },
+        { "title": "第14集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第14集.mp4", "sort": 10013, "start": "0:02:00", "end": "0:44:17" },
+        { "title": "第15集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第15集.mp4", "sort": 10014, "start": "0:02:00", "end": "0:44:30" },
+        { "title": "第16集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第16集.mp4", "sort": 10015, "start": "0:02:00", "end": "0:44:20" },
+        { "title": "第17集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第17集.mp4", "sort": 10016, "start": "0:02:00", "end": "0:46:01" },
+        { "title": "第18集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第18集.mp4", "sort": 10017, "start": "0:02:00", "end": "0:47:01" },
+        { "title": "第19集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第19集.mp4", "sort": 10018, "start": "0:02:00", "end": "0:47:06" },
+        { "title": "第20集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第20集.mp4", "sort": 10019, "start": "0:02:00", "end": "0:45:51" },
+        { "title": "第21集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第21集.mp4", "sort": 10020, "start": "0:02:00", "end": "0:45:34" },
+        { "title": "第22集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第22集.mp4", "sort": 10021, "start": "0:02:00", "end": "0:45:55" },
+        { "title": "第23集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第23集.mp4", "sort": 10022, "start": "0:02:00", "end": "0:45:50" },
+        { "title": "第24集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第24集.mp4", "sort": 10023, "start": "0:02:00", "end": "0:47:43" },
+        { "title": "第25集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第25集.mp4", "sort": 10024, "start": "0:02:00", "end": "0:45:22" },
+        { "title": "第26集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第26集.mp4", "sort": 10025, "start": "0:02:00", "end": "0:43:50" },
+        { "title": "第27集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第27集.mp4", "sort": 10026, "start": "0:02:00", "end": "0:44:55" },
+        { "title": "第28集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第28集.mp4", "sort": 10027, "start": "0:02:00", "end": "0:45:00" },
+        { "title": "第29集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第29集.mp4", "sort": 10028, "start": "0:02:00", "end": "0:43:40" },
+        { "title": "第30集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第30集.mp4", "sort": 10029, "start": "0:02:00", "end": "0:43:40" },
+        { "title": "第31集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第31集.mp4", "sort": 10030, "start": "0:02:00", "end": "0:44:20" },
+        { "title": "第32集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第32集.mp4", "sort": 10031, "start": "0:02:00", "end": "0:44:57" },
+        { "title": "第33集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第33集.mp4", "sort": 10032, "start": "0:02:00", "end": "0:44:41" },
+        { "title": "第34集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第34集.mp4", "sort": 10033, "start": "0:02:00", "end": "0:45:02" },
+        { "title": "第35集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第35集.mp4", "sort": 10034, "start": "0:02:00", "end": "0:46:56" },
+        { "title": "第36集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第36集.mp4", "sort": 10035, "start": "0:02:00", "end": "0:46:28" },
+        { "title": "第37集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第37集.mp4", "sort": 10036, "start": "0:02:00", "end": "0:46:32" },
+        { "title": "第38集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第38集.mp4", "sort": 10037, "start": "0:02:00", "end": "0:47:10" },
+        { "title": "第39集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第39集.mp4", "sort": 10038, "start": "0:02:00", "end": "0:44:36" },
+        { "title": "第40集", "path": "D:\\Codex\\youtube-skill\\downloads\\少年包青天\\第40集.mp4", "sort": 10039, "start": "0:02:00" }
       ]
     },
     {
@@ -124,39 +202,17 @@
       "title": "武林外传",
       "url": "https://www.bilibili.com/video/BV1BZ1uzWEgB",
       "items": [
-        {
-          "page": 1, "title": "武林外传1-8", "sort": 1001, "start": "2:01:37", "end": "7:54:15"
-        },
-        {
-          "page": 2, "title": "武林外传9-16", "sort": 1002, "start": "2:00:01", "end": "7:45:27"
-        },
-        {
-          "page": 3, "title": "武林外传17-24", "sort": 1003, "start": "2:01:37", "end": "7:49:56"
-        },
-        {
-          "page": 4, "title": "武林外传25-32", "sort": 1004, "start": "2:00:01", "end": "7:44:22"
-        },
-        {
-          "page": 5, "title": "武林外传33-40", "sort": 1005, "start": "2:01:37", "end": "7:52:10"
-        },
-        {
-          "page": 6, "title": "武林外传41-48", "sort": 1006, "start": "2:01:37", "end": "7:51:10"
-        },
-        {
-          "page": 7, "title": "武林外传49-56", "sort": 1007, "start": "2:01:37", "end": "7:52:20"
-        },
-        {
-          "page": 8, "title": "武林外传57-64", "sort": 1008, "start": "2:01:37", "end": "7:50:12"
-        },
-        {
-          "page": 9, "title": "武林外传65-72", "sort": 1009, "start": "2:01:37", "end": "7:52:19"
-        },
-        {
-          "page": 10, "title": "武林外传73-77", "sort": 1010, "start": "2:01:37", "end": "5:41:54"
-        },
-        {
-          "page": 11, "title": "武林外传78-81", "sort": 1011, "start": "2:00:01", "end": "4:56:51"
-        }
+        { "page": 1, "title": "武林外传1-8", "sort": 1001, "start": "2:01:37", "end": "7:54:15" },
+        { "page": 2, "title": "武林外传9-16", "sort": 1002, "start": "2:00:01", "end": "7:45:27" },
+        { "page": 3, "title": "武林外传17-24", "sort": 1003, "start": "2:01:37", "end": "7:49:56" },
+        { "page": 4, "title": "武林外传25-32", "sort": 1004, "start": "2:00:01", "end": "7:44:22" },
+        { "page": 5, "title": "武林外传33-40", "sort": 1005, "start": "2:01:37", "end": "7:52:10" },
+        { "page": 6, "title": "武林外传41-48", "sort": 1006, "start": "2:01:37", "end": "7:51:10" },
+        { "page": 7, "title": "武林外传49-56", "sort": 1007, "start": "2:01:37", "end": "7:52:20" },
+        { "page": 8, "title": "武林外传57-64", "sort": 1008, "start": "2:01:37", "end": "7:50:12" },
+        { "page": 9, "title": "武林外传65-72", "sort": 1009, "start": "2:01:37", "end": "7:52:19" },
+        { "page": 10, "title": "武林外传73-77", "sort": 1010, "start": "2:01:37", "end": "5:41:54" },
+        { "page": 11, "title": "武林外传78-81", "sort": 1011, "start": "2:00:01", "end": "4:56:51" }
       ]
     },
     {

@@ -299,22 +299,49 @@ input[type='range']:focus-visible {
   pointer-events: none;
 }
 
-.preview__empty,
+.preview__upnext,
 .preview__caption {
   position: absolute;
-  margin: 0;
   pointer-events: none;
   transition: opacity 0.25s;
 }
 
-.preview__empty {
+.preview__upnext {
   inset: 0;
-  display: grid;
-  place-items: center;
-  color: var(--color-text-faint);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  overflow: hidden;
+  padding: 0.7rem 1rem;
+  border-radius: 9px;
+  background: rgba(5, 4, 4, 0.58);
+}
+
+.preview__upnext-label {
+  margin: 0;
+  color: var(--color-text-dim);
+}
+
+.preview__upnext-list {
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  list-style: none;
+}
+
+.preview__upnext-list li {
+  overflow: hidden;
+  color: var(--color-text);
+  font-size: 1.05rem;
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .preview__caption {
+  margin: 0;
   left: 0;
   right: 0;
   bottom: 0;
@@ -325,7 +352,7 @@ input[type='range']:focus-visible {
   opacity: 0;
 }
 
-.is-previewing .preview__empty {
+.is-previewing .preview__upnext {
   opacity: 0;
 }
 
@@ -1098,18 +1125,21 @@ body.seat-selector-only .toast {
   pointer-events: none;
 }
 
+.cinema-screen-surface.has-curtain .cinema-screen-mount {
+  clip-path: inset(
+    var(--cinema-curtain-top, 0%)
+    0
+    var(--cinema-curtain-bottom, 0%)
+    0
+  );
+}
+
 .cinema-bilibili-webview {
   width: 100%;
   height: 100%;
   display: flex;
   background: #000;
   pointer-events: none;
-  clip-path: inset(0 0 0 0);
-  transition: clip-path 0.2s ease;
-}
-
-.cinema-screen-surface.has-curtain .cinema-bilibili-webview {
-  clip-path: inset(var(--cinema-curtain-top, 9%) 0 0 0);
 }
 
 @media screen and (max-width: 900px), screen and (max-height: 720px) {

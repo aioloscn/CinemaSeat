@@ -34,8 +34,9 @@ A new take on the 2016 [Cinema Seat Preview Experiment](https://github.com/codro
 - Space is ignored while a player control has keyboard focus, so it never re-triggers the last clicked button.
 - Electron opens maximized. `Ctrl+H` toggles native fullscreen, left/right seek by 5 seconds,
   and up/down adjust volume by 10% without showing a player-side volume overlay.
-- `Ctrl+Y` toggles a black curtain over the big screen. While it is open, `Ctrl+Up`
-  shortens it by 1%, and `Ctrl+Down` extends it by 1%.
+- `Ctrl+Y` closes or opens both the top and bottom black curtains configured for the current
+  video. While they are open, `Ctrl+Up` shortens the top curtain by 1%, and `Ctrl+Down`
+  extends it by 1%.
 - `Ctrl+N` toggles the optional NPC test audience.
 - On the map, Tab in, then use the arrow keys and Enter.
 
@@ -57,6 +58,17 @@ npm start
 
 Video sources are read from `videos.json`. It supports flat B站 video entries and
 `items` lists with `page`, `start` and `end`, matching the existing B站 video catalog shape.
+An optional `keywords` field can hold same-title disambiguation terms as an array (or a
+comma-separated string); collection-level keywords are inherited by every item. The AI
+anchor bridge receives the current entry's keywords with the playback snapshot.
+Optional `topCurtain` and `bottomCurtain` fields set fixed black coverage above and below
+the video as percentages. For example, `"topCurtain": "10%"` and
+`"bottomCurtain": "5%"`; numbers such as `10` and `5` also work. They are inherited by
+collection items. Omitting a field, leaving it empty or setting `"0%"` adds no coverage on
+that edge. `Ctrl+Y` closes or opens both configured black curtains together.
+An optional `lightsOnTime` field raises the house lights when the video reaches that media
+time and keeps them on for the rest of that entry, for example `"lightsOnTime": "1:52:00"`.
+It uses the same timeline as `start` and `end` and is inherited by collection items.
 Local MP4 collections use `"platform": "local"` and a filesystem `path` on each item.
 They are streamed by the local range server, skip the B站 login and quality flow, and report
 their native 1080P picture directly in the HUD.

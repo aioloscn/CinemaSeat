@@ -17,7 +17,11 @@ import { SeatPreview } from './preview.js';
 import { SeatMap } from './map.js';
 import { Audience } from './audience.js';
 import { CSS3DObject, CSS3DRenderer } from './lib/addons/CSS3DRenderer.js';
-import { BilibiliPlayer } from './player.js';
+import {
+  BilibiliPlayer,
+  cyclicPlaylistTail,
+  hasReachedLightsOnTime,
+} from './player.js';
 
 const $ = (selector) => document.querySelector(selector);
 const dom = {
@@ -53,6 +57,7 @@ const dom = {
   panelClose: $('.panel__close'),
   map: $('.map'),
   previewWindow: $('.preview__window'),
+  previewUpNextList: $('.preview__upnext-list'),
   previewCaption: $('.preview__caption'),
   loaderLevel: $('.loader__level'),
   loaderPercent: $('.loader__percent'),
@@ -131,12 +136,24 @@ async function start() {
   playerSurface.style.height = `${1200 * videoSurfaceHeight / videoSurfaceWidth}px`;
   playerSurface.style.display = 'none';
   let screenCurtainOpen = false;
-  let screenCurtainHeight = 9;
+  let screenCurtainTop = 0;
+  let screenCurtainBottom = 0;
+  let configuredScreenCurtainSource = null;
   const syncScreenCurtain = () => {
     playerSurface.classList.toggle('has-curtain', screenCurtainOpen);
     playerSurface.dataset.curtain = screenCurtainOpen ? '1' : '0';
-    playerSurface.dataset.curtainHeight = String(screenCurtainHeight);
-    playerSurface.style.setProperty('--cinema-curtain-top', `${screenCurtainHeight}%`);
+    playerSurface.dataset.curtainHeight = String(screenCurtainTop);
+    playerSurface.dataset.curtainBottom = String(screenCurtainBottom);
+    playerSurface.style.setProperty('--cinema-curtain-top', `${screenCurtainTop}%`);
+    playerSurface.style.setProperty('--cinema-curtain-bottom', `${screenCurtainBottom}%`);
+  };
+  const applyConfiguredScreenCurtains = (source) => {
+    if (!source || source === configuredScreenCurtainSource) return;
+    configuredScreenCurtainSource = source;
+    screenCurtainTop = Math.max(0, Math.min(100, Number(source.topCurtainPercent) || 0));
+    screenCurtainBottom = Math.max(0, Math.min(100, Number(source.bottomCurtainPercent) || 0));
+    screenCurtainOpen = screenCurtainTop > 0 || screenCurtainBottom > 0;
+    syncScreenCurtain();
   };
   syncScreenCurtain();
   window.cinemaDesktop?.onToggleCurtain?.(() => {
@@ -578,9 +595,11 @@ async function start() {
     const title = String(
       bilibiliPlayer?.currentSource?.title || dom.title.textContent || '',
     ).trim();
+    const keywords = bilibiliPlayer?.currentSource?.keywords || [];
     const playback = hasPlayback && title
       ? {
         title,
+        keywords,
         progressSeconds: Math.max(0, Math.round(timeline.current - timeline.start)),
         durationSeconds: timeline.duration > 0 ? Math.round(timeline.duration) : null,
         playing: bilibiliPlayer
@@ -755,6 +774,7 @@ async function start() {
   });
 
   let playlistSignature = '';
+  let previewQueueSignature = '';
   let playlistGroupSequence = 0;
   let lastPlaylistCurrent = null;
   const expandedPlaylistGroups = new Set();
@@ -807,6 +827,22 @@ async function start() {
       group.entries.push({ source, index });
     });
     return groups;
+  };
+
+  const syncPreviewQueue = () => {
+    const sources = bilibiliPlayer?.sources || [];
+    const current = Number(bilibiliPlayer?.sourceIndex) || 0;
+    const upcoming = cyclicPlaylistTail(sources, current);
+    const signature = `${current}\u0000${upcoming
+      .map((source) => `${source.id}\u0000${source.itemTitle}\u0000${source.title}`)
+      .join('\u0001')}`;
+    if (signature === previewQueueSignature) return;
+    previewQueueSignature = signature;
+    dom.previewUpNextList.replaceChildren(...upcoming.map((source) => {
+      const item = document.createElement('li');
+      item.textContent = source.title;
+      return item;
+    }));
   };
 
   function syncPlaylist() {
@@ -877,6 +913,7 @@ async function start() {
     dom.previous.disabled = !hasChoice;
     dom.next.disabled = !hasChoice;
     dom.playlist.disabled = sources.length === 0;
+    syncPreviewQueue();
   }
 
   dom.previous.addEventListener('click', () => {
@@ -1026,10 +1063,10 @@ async function start() {
       return;
     }
     if (key === 'CurtainUp' || key === 'CurtainDown') {
-      if (!screenCurtainOpen) return;
-      screenCurtainHeight = Math.max(
+      if (!screenCurtainOpen || screenCurtainTop <= 0) return;
+      screenCurtainTop = Math.max(
         1,
-        Math.min(100, screenCurtainHeight + (key === 'CurtainUp' ? -1 : 1)),
+        Math.min(100, screenCurtainTop + (key === 'CurtainUp' ? -1 : 1)),
       );
       syncScreenCurtain();
       return;
@@ -1101,6 +1138,7 @@ async function start() {
       dom.title.textContent = source.title;
       dom.panelTitle.textContent = source.title;
       dom.panelMeta.textContent = 'Screen 1';
+      applyConfiguredScreenCurtains(source);
     }
     syncSoundButton(Boolean(state?.muted), Number(state?.volume ?? 1));
     syncQualityButton();
@@ -1108,7 +1146,7 @@ async function start() {
     renderProgress();
     const playing = Boolean(state?.attached && !state.paused && !state.ended);
     setPlaying(playing);
-    if (playing) {
+    if (playing && !hasReachedLightsOnTime(source, state?.currentTime)) {
       dimLights(true);
     } else {
       dimLights(false);

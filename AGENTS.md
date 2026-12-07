@@ -12,9 +12,11 @@ Notes for coding agents working on this repo. Read [README.md](README.md) first 
   `%TEMP%/cinema-seat-smoke.png`.
 - The renderer is still plain HTML, CSS and ES modules. `main.mjs` serves it over a local
   range-capable HTTP server. Three.js r186, CSS3DRenderer and GSAP are vendored in `js/lib/`.
-- `videos.json` is the B站 video catalog. Keep B站 authentication, video commands and
-  cinema audio in `preload.cjs`; quality is executed by `main.mjs` and the HUD talks to
-  `js/player.js`.
+- `videos.json` is the B站 video catalog. Optional `keywords` entries disambiguate
+  same-title works and travel through the playback snapshot to the AI context. Optional
+  `lightsOnTime` entries raise the house lights for the rest of that video. Keep B站
+  authentication, video commands and cinema audio in `preload.cjs`; quality is executed by
+  `main.mjs` and the HUD talks to `js/player.js`.
 - `main.mjs` watches the active `videos.json` and pushes validated configuration updates to
   `js/player.js`; current playback is preserved when its BVID/page still exists. The guest
   `edge` event automatically advances through the flattened playlist.
@@ -110,8 +112,8 @@ Notes for coding agents working on this repo. Read [README.md](README.md) first 
 - `main.mjs` owns Electron keyboard handling so shortcuts also work while the B站 WebView
   has focus: `Ctrl+H` and arrows for seek/volume. Player buttons and range controls intentionally
   suppress focus outlines. The production window maximizes before it is shown.
-- `Ctrl+Y` toggles the `has-curtain` class on the CSS3D screen surface, clipping the top 9%
-  of the WebView to reveal the black screen backing without moving the video.
+- `Ctrl+Y` toggles the configured top and bottom black curtains on the CSS3D screen surface,
+  revealing the black screen backing without moving the video.
 
 ## Style
 

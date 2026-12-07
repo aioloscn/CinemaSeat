@@ -2,6 +2,8 @@ import { createServer } from 'node:http';
 
 const SOURCE_ID = 'cinema-seat';
 const FRESH_MS = 15_000;
+const MAX_KEYWORDS = 12;
+const MAX_KEYWORD_LENGTH = 40;
 
 function text(value, max) {
   return typeof value === 'string'
@@ -14,6 +16,22 @@ function finiteInteger(value, max = 7 * 24 * 3600) {
   return Number.isSafeInteger(number) && number >= 0 && number <= max ? number : null;
 }
 
+function keywords(value) {
+  const parts = Array.isArray(value)
+    ? value
+    : typeof value === 'string' ? value.split(/[,，;；\n]/) : [];
+  const seen = new Set();
+  const normalized = [];
+  for (const part of parts) {
+    const keyword = text(part, MAX_KEYWORD_LENGTH);
+    if (!keyword || seen.has(keyword)) continue;
+    seen.add(keyword);
+    normalized.push(keyword);
+    if (normalized.length >= MAX_KEYWORDS) break;
+  }
+  return normalized;
+}
+
 function normalizePlayback(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const title = text(value.title, 120);
@@ -24,6 +42,7 @@ function normalizePlayback(value) {
     ? null : finiteInteger(durationValue);
   return {
     title,
+    keywords: keywords(value.keywords),
     progressSeconds,
     durationSeconds,
     playing: value.playing === true,

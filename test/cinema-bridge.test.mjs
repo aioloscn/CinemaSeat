@@ -18,12 +18,15 @@ import {
 } from '../js/audience-directory.js';
 import { buildAcousticProfile } from '../js/acoustics.js';
 import {
+  BilibiliPlayer,
   curtainHasMasks,
   curtainClipPath,
   cyclicPlaylistTail,
   effectivePlaybackGain,
   expandSources,
   hasReachedLightsOnTime,
+  playbackFailureDelay,
+  previewPlaylistQueue,
   resolveSourceQuery,
 } from '../js/player.js';
 
@@ -174,6 +177,49 @@ test('built-in video volume is inherited without changing the cinema volume', ()
   assert.equal(effectivePlaybackGain(0.9, 80, true), 0);
 });
 
+test('playback failures advance quickly and back off only after a full playlist pass', () => {
+  assert.equal(playbackFailureDelay(1, 4), 500);
+  assert.equal(playbackFailureDelay(3, 4), 500);
+  assert.equal(playbackFailureDelay(4, 4), 2000);
+  assert.equal(playbackFailureDelay(5, 4), 500);
+  assert.equal(playbackFailureDelay(8, 4), 4000);
+  assert.equal(playbackFailureDelay(100, 4), 30000);
+  assert.equal(playbackFailureDelay(1, 1), 2000);
+});
+
+test('a failed source advances while preserving paused playback intent', async () => {
+  const player = Object.create(BilibiliPlayer.prototype);
+  Object.assign(player, {
+    sources: [{ title: '失效片源' }, { title: '可播放片源' }],
+    sourceIndex: 0,
+    failingCurrentSource: false,
+    failedSourceCount: 0,
+    frameReady: true,
+    playbackRequested: false,
+    failureSkipTimer: 0,
+    webview: null,
+    publishState(next) {
+      this.state = { ...this.state, ...next };
+    },
+  });
+  player.clearStartupFailureTimer = () => {};
+  let selected = null;
+  player.select = (index, options) => {
+    selected = { index, options };
+    player.sourceIndex = index;
+    player.failingCurrentSource = false;
+    return true;
+  };
+
+  assert.equal(player.handlePlaybackFailure({ reason: 'media-error' }), true);
+  await new Promise((resolveWait) => setTimeout(resolveWait, 550));
+
+  assert.deepEqual(selected, {
+    index: 1,
+    options: { autoplay: false, resetFailureBudget: false },
+  });
+});
+
 test('video config applies inherited curtains and keeps unconfigured videos closed', () => {
   const sources = expandSources({
     sources: [
@@ -268,12 +314,33 @@ test('video config applies a source-scoped lights-on time', () => {
   assert.equal(hasReachedLightsOnTime(sources[1], 7200), false);
 });
 
-test('upcoming playlist wraps from the final entry to the lowest sort', () => {
+test('preview playlist wraps from the final entry to the lowest sort', () => {
   const sources = [{ sort: 10 }, { sort: 20 }, { sort: 30 }];
 
   assert.deepEqual(cyclicPlaylistTail(sources, 0), [sources[1], sources[2]]);
   assert.deepEqual(cyclicPlaylistTail(sources, 1), [sources[2], sources[0]]);
   assert.deepEqual(cyclicPlaylistTail(sources, 2), [sources[0], sources[1]]);
+});
+
+test('preview playlist fills ten slots without repeating the current entry', () => {
+  const sources = Array.from({ length: 11 }, (_, index) => ({ sort: index * 10 }));
+
+  const queue = previewPlaylistQueue(sources, 5);
+
+  assert.equal(queue.length, 10);
+  assert.deepEqual(queue, [
+    sources[6],
+    sources[7],
+    sources[8],
+    sources[9],
+    sources[10],
+    sources[0],
+    sources[1],
+    sources[2],
+    sources[3],
+    sources[4],
+  ]);
+  assert.equal(queue.includes(sources[5]), false);
 });
 
 test('source title lookup requires one unambiguous catalog match', () => {
@@ -313,6 +380,10 @@ test('acoustic profiles make front, rear and side seats sound different', () => 
   assert.ok(left.reverb.balance < 0);
   assert.ok(right.reverb.balance > 0);
   assert.notEqual(left.seat.zoneKey, right.seat.zoneKey);
+
+  const wideCinema = buildAcousticProfile([0, 1.3, 20], { speakerSpread: 5 });
+  assert.equal(wideCinema.direct[0].position[0], -5);
+  assert.equal(wideCinema.direct[1].position[0], 5);
 });
 
 test('audience labels use usernames and stable platform identities', () => {

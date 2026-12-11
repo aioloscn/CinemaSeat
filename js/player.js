@@ -9,6 +9,12 @@ const LOCAL_QUALITY = 80;
 const COLLECTION_TITLE_MAX_LENGTH = 10;
 const MAX_KEYWORDS = 12;
 const MAX_KEYWORD_LENGTH = 40;
+const PLAYBACK_START_TIMEOUT_MS = 25_000;
+const PLAYBACK_READY_PAUSE_TIMEOUT_MS = 12_000;
+const PLAYBACK_STALL_TIMEOUT_MS = 25_000;
+const PLAYBACK_FAILURE_QUICK_DELAY_MS = 500;
+const PLAYBACK_FAILURE_BACKOFF_BASE_MS = 2_000;
+const PLAYBACK_FAILURE_BACKOFF_MAX_MS = 30_000;
 const QUALITY_LABELS = new Map([
   [16, '360P'],
   [32, '480P'],
@@ -32,6 +38,17 @@ export function effectivePlaybackGain(volume, builtInVolumePercent = 100, muted 
   return uiVolume * builtIn / 100;
 }
 
+export function playbackFailureDelay(failedSourceCount, sourceCount) {
+  const failures = Math.max(1, Math.trunc(Number(failedSourceCount)) || 1);
+  const total = Math.max(1, Math.trunc(Number(sourceCount)) || 1);
+  if (failures % total !== 0) return PLAYBACK_FAILURE_QUICK_DELAY_MS;
+  const completedCycles = Math.floor(failures / total);
+  return Math.min(
+    PLAYBACK_FAILURE_BACKOFF_MAX_MS,
+    PLAYBACK_FAILURE_BACKOFF_BASE_MS * 2 ** Math.max(0, completedCycles - 1),
+  );
+}
+
 export function cyclicPlaylistTail(sources, currentIndex) {
   const list = Array.isArray(sources) ? sources : [];
   if (!list.length) return [];
@@ -40,6 +57,12 @@ export function cyclicPlaylistTail(sources, currentIndex) {
     ? ((numericIndex % list.length) + list.length) % list.length
     : 0;
   return [...list.slice(index + 1), ...list.slice(0, index)];
+}
+
+export function previewPlaylistQueue(sources, currentIndex, capacity = 10) {
+  const queue = cyclicPlaylistTail(sources, currentIndex);
+  const limit = Math.max(0, Math.trunc(Number(capacity)) || 0);
+  return queue.slice(0, limit);
 }
 
 function bilibiliVideoId(source) {
@@ -461,6 +484,7 @@ export class BilibiliPlayer {
     onScreenLight = null,
     onPreviewFrame = null,
     onVideoReady = null,
+    onPlaybackFailure = null,
   }) {
     this.mount = mount;
     this.configUrl = configUrl;
@@ -469,6 +493,7 @@ export class BilibiliPlayer {
     this.onScreenLight = onScreenLight;
     this.onPreviewFrame = onPreviewFrame;
     this.onVideoReady = onVideoReady;
+    this.onPlaybackFailure = onPlaybackFailure;
     this.webview = null;
     this.domReady = false;
     this.guestReady = false;
@@ -485,6 +510,14 @@ export class BilibiliPlayer {
     this.bilibiliLoggedIn = false;
     this.qualityAutoRetryKey = '';
     this.autoplay = false;
+    this.playbackRequested = false;
+    this.failureSkipTimer = 0;
+    this.startupFailureTimer = 0;
+    this.startupFailureSourceIndex = -1;
+    this.failingCurrentSource = false;
+    this.failedSourceCount = 0;
+    this.lastPlaybackProgressAt = 0;
+    this.lastPlaybackProgressTime = null;
     this.persistenceEnabled = !globalThis.cinemaDesktop?.isSmokeTest
       || Boolean(globalThis.cinemaDesktop?.isPersistenceTest);
     this.persistenceReady = false;
@@ -510,7 +543,17 @@ export class BilibiliPlayer {
       qualityTarget: 80,
       readyState: 0,
     });
-    window.addEventListener('pagehide', () => this.flushPlaybackState());
+    this.healthTimer = globalThis.setInterval?.(
+      () => this.checkPlaybackHealth(),
+      1000,
+    ) || 0;
+    this.unsubscribeInvalidVideo = globalThis.cinemaDesktop?.onBilibiliInvalidVideo?.(
+      (payload) => this.handleInvalidBilibiliVideo(payload),
+    ) || null;
+    window.addEventListener('pagehide', () => {
+      this.flushPlaybackState();
+      this.dispose();
+    });
   }
 
   get currentSource() {
@@ -542,6 +585,139 @@ export class BilibiliPlayer {
 
   get playing() {
     return Boolean(this.state.attached && !this.state.paused && !this.state.ended);
+  }
+
+  clearStartupFailureTimer() {
+    clearTimeout(this.startupFailureTimer);
+    this.startupFailureTimer = 0;
+    this.startupFailureSourceIndex = -1;
+  }
+
+  clearFailureSkipTimer() {
+    clearTimeout(this.failureSkipTimer);
+    this.failureSkipTimer = 0;
+  }
+
+  resetPlaybackFailureBudget() {
+    this.clearFailureSkipTimer();
+    this.clearStartupFailureTimer();
+    this.failingCurrentSource = false;
+    this.failedSourceCount = 0;
+    this.lastPlaybackProgressAt = 0;
+    this.lastPlaybackProgressTime = null;
+  }
+
+  armStartupFailureTimer() {
+    this.clearStartupFailureTimer();
+    if (!this.currentSource) return;
+    const sourceIndex = this.sourceIndex;
+    this.startupFailureSourceIndex = sourceIndex;
+    this.startupFailureTimer = globalThis.setTimeout(() => {
+      this.startupFailureTimer = 0;
+      if (this.sourceIndex !== sourceIndex || this.frameReady || !this.currentSource) return;
+      this.handlePlaybackFailure({
+        reason: 'startup-timeout',
+        message: '视频在限定时间内没有出现可播放画面',
+      });
+    }, PLAYBACK_START_TIMEOUT_MS);
+  }
+
+  checkPlaybackHealth() {
+    if (this.failingCurrentSource
+      || !this.frameReady
+      || !this.playbackRequested
+      || this.state.ended) {
+      this.lastPlaybackProgressAt = 0;
+      this.lastPlaybackProgressTime = null;
+      return;
+    }
+    const now = performance.now();
+    if (this.state.paused) {
+      if (this.lastPlaybackProgressAt <= 0) {
+        this.lastPlaybackProgressAt = now;
+        this.lastPlaybackProgressTime = Number(this.state.currentTime) || 0;
+        return;
+      }
+      if (now - this.lastPlaybackProgressAt < PLAYBACK_READY_PAUSE_TIMEOUT_MS) return;
+      this.handlePlaybackFailure({
+        reason: 'playback-not-started',
+        message: '视频已加载，但播放没有开始',
+      });
+      return;
+    }
+    const currentTime = Number(this.state.currentTime) || 0;
+    if (this.lastPlaybackProgressAt <= 0
+      || this.lastPlaybackProgressTime === null
+      || Math.abs(currentTime - this.lastPlaybackProgressTime) >= 0.2) {
+      this.lastPlaybackProgressAt = now;
+      this.lastPlaybackProgressTime = currentTime;
+      return;
+    }
+    if (now - this.lastPlaybackProgressAt < PLAYBACK_STALL_TIMEOUT_MS) return;
+    this.handlePlaybackFailure({
+      reason: 'playback-stalled',
+      message: '视频播放长时间没有推进',
+    });
+  }
+
+  handlePlaybackFailure({ reason = 'playback-error', message = '' } = {}) {
+    if (!this.currentSource || this.failingCurrentSource) return false;
+    this.failingCurrentSource = true;
+    this.clearStartupFailureTimer();
+    this.frameReady = false;
+    this.failedSourceCount += 1;
+    const delayMs = playbackFailureDelay(this.failedSourceCount, this.sources.length);
+    const source = this.currentSource;
+    const failureMessage = String(message || '视频播放失败');
+    this.publishState({
+      attached: false,
+      paused: true,
+      ended: false,
+      readyState: 0,
+      error: failureMessage,
+    }, true);
+    if (this.webview) {
+      this.webview.style.opacity = '0';
+      this.webview.style.visibility = 'hidden';
+    }
+    try {
+      this.onPlaybackFailure?.({
+        source,
+        reason,
+        message: failureMessage,
+        delayMs,
+        failedSourceCount: this.failedSourceCount,
+      });
+    } catch {}
+    this.failureSkipTimer = globalThis.setTimeout(() => {
+      this.failureSkipTimer = 0;
+      if (!this.currentSource || !this.failingCurrentSource) return;
+      const autoplay = this.playbackRequested;
+      if (this.sources.length <= 1) {
+        this.loadCurrentSource({ autoplay, forceReload: true });
+        return;
+      }
+      const nextIndex = (this.sourceIndex + 1) % this.sources.length;
+      this.select(nextIndex, { autoplay, resetFailureBudget: false });
+    }, delayMs);
+    return true;
+  }
+
+  handleInvalidBilibiliVideo(payload = {}) {
+    if (this.currentPlatform !== 'bilibili') return false;
+    return this.handlePlaybackFailure({
+      reason: 'invalid-navigation',
+      message: `B站片源跳转失败${payload.url ? `：${payload.url}` : ''}`,
+    });
+  }
+
+  dispose() {
+    this.clearStartupFailureTimer();
+    this.clearFailureSkipTimer();
+    clearInterval(this.healthTimer);
+    this.healthTimer = 0;
+    this.unsubscribeInvalidVideo?.();
+    this.unsubscribeInvalidVideo = null;
   }
 
   async init() {
@@ -622,6 +798,7 @@ export class BilibiliPlayer {
       };
     }
     const shouldAutoplay = this.playing;
+    this.resetPlaybackFailureBudget();
     this.sourceIndex = findDefaultIndex({ raw: config }, sources);
     this.loadCurrentSource({ autoplay: shouldAutoplay });
     return {
@@ -648,10 +825,10 @@ export class BilibiliPlayer {
     webview.addEventListener('did-fail-load', (event) => {
       if (event.errorCode === -3 || event.isMainFrame === false) return;
       const surface = this.currentPlatform === 'local' ? '本地视频页面' : 'B站页面';
-      this.publishState({
-        attached: false,
-        error: `${surface}加载失败：${event.errorDescription || event.errorCode}`,
-      }, true);
+      this.handlePlaybackFailure({
+        reason: 'webview-load',
+        message: `${surface}加载失败：${event.errorDescription || event.errorCode}`,
+      });
     });
     webview.addEventListener('ipc-message', (event) => {
       const payload = event.args?.[0] || {};
@@ -702,7 +879,13 @@ export class BilibiliPlayer {
     if (payload.type === 'video-ready') {
       const playbackId = Number(payload.playbackId);
       if (Number.isFinite(playbackId) && playbackId !== this.sourceIndex + 1) return;
+      this.clearStartupFailureTimer();
+      this.clearFailureSkipTimer();
       this.frameReady = true;
+      this.failingCurrentSource = false;
+      this.failedSourceCount = 0;
+      this.lastPlaybackProgressAt = performance.now();
+      this.lastPlaybackProgressTime = Number(payload.currentTime) || 0;
       this.persistenceReady = true;
       this.readyLatencyMs = this.loadStartedAt > 0
         ? Math.round(performance.now() - this.loadStartedAt)
@@ -737,6 +920,7 @@ export class BilibiliPlayer {
         qualityTarget: this.qualityTarget(),
         decodedQuality: Number(payload.decodedQuality) || null,
       });
+      this.checkPlaybackHealth();
       return;
     }
     if (payload.type === 'spatial-audio') {
@@ -792,7 +976,13 @@ export class BilibiliPlayer {
       return;
     }
     if (payload.type === 'playback-error') {
-      this.publishState({ ...this.state, error: payload.message || '播放失败' }, true);
+      if (payload.name === 'AbortError') return;
+      const playbackId = Number(payload.playbackId);
+      if (Number.isFinite(playbackId) && playbackId !== this.sourceIndex + 1) return;
+      this.handlePlaybackFailure({
+        reason: payload.name || (payload.fatal ? 'media-error' : 'playback-command'),
+        message: payload.message || '播放失败',
+      });
     }
   }
 
@@ -814,10 +1004,14 @@ export class BilibiliPlayer {
     if (changed) this.persistPlaybackState();
   }
 
-  loadCurrentSource({ autoplay = true, startSeconds = null } = {}) {
+  loadCurrentSource({ autoplay = true, startSeconds = null, forceReload = false } = {}) {
     const source = this.currentSource;
     if (!source || !this.webview) return;
+    this.clearFailureSkipTimer();
+    this.clearStartupFailureTimer();
+    this.failingCurrentSource = false;
     this.autoplay = Boolean(autoplay);
+    this.playbackRequested = Boolean(autoplay);
     this.domReady = false;
     this.guestReady = false;
     this.frameReady = false;
@@ -856,9 +1050,12 @@ export class BilibiliPlayer {
       error: null,
       qualityTarget: this.qualityTarget(source),
     }, true);
-    this.webview.src = local
+    const nextUrl = local
       ? this.localSurfaceUrl()
       : source.playUrl;
+    if (forceReload && this.webview.src === nextUrl) this.webview.reload();
+    else this.webview.src = nextUrl;
+    this.armStartupFailureTimer();
   }
 
   configureGuest() {
@@ -969,14 +1166,19 @@ export class BilibiliPlayer {
   }
 
   play() {
-    if (!this.frameReady && !this.state.attached) {
-      this.loadCurrentSource({ autoplay: true });
+    this.playbackRequested = true;
+    if (!this.frameReady || this.state.error || !this.state.attached) {
+      this.resetPlaybackFailureBudget();
+      this.loadCurrentSource({ autoplay: true, forceReload: true });
       return;
     }
+    this.lastPlaybackProgressAt = performance.now();
+    this.lastPlaybackProgressTime = Number(this.state.currentTime) || 0;
     this.send({ type: 'play' });
   }
 
   pause() {
+    this.playbackRequested = false;
     this.send({ type: 'pause' });
   }
 
@@ -1017,7 +1219,9 @@ export class BilibiliPlayer {
     return this.send({
       type: 'listener',
       ...pose,
-      acoustics: buildAcousticProfile(pose.position),
+      acoustics: buildAcousticProfile(pose.position, {
+        speakerSpread: 6,
+      }),
     });
   }
 
@@ -1356,18 +1560,19 @@ export class BilibiliPlayer {
     return true;
   }
 
-  select(index) {
+  select(index, { autoplay = true, resetFailureBudget = true } = {}) {
     const next = Number(index);
     if (!Number.isInteger(next) || next < 0 || next >= this.sources.length) {
       return false;
     }
+    if (resetFailureBudget) this.resetPlaybackFailureBudget();
     if (next === this.sourceIndex && !this.frameReady && !this.state.attached) {
-      this.loadCurrentSource({ autoplay: true });
+      this.loadCurrentSource({ autoplay, forceReload: true });
       return true;
     }
     if (next === this.sourceIndex) return false;
     this.sourceIndex = next;
-    this.loadCurrentSource({ autoplay: true });
+    this.loadCurrentSource({ autoplay });
     return true;
   }
 

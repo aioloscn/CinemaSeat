@@ -5,6 +5,8 @@ export const ACOUSTIC_SPEAKERS = Object.freeze([
   Object.freeze([-3.6, 4.91, 0.3]),
   Object.freeze([3.6, 4.91, 0.3]),
 ]);
+const SPEAKER_HEIGHT = 4.91;
+const SPEAKER_Z = 0.3;
 
 export const AUDITORIUM_ACOUSTICS = Object.freeze({
   halfWidth: 9,
@@ -43,8 +45,17 @@ function reflectedPoint(speaker, kind, room) {
   return [speaker[0], speaker[1], 2 * room.back - speaker[2]];
 }
 
-export function buildAcousticProfile(position) {
+function speakersAtSpread(spread) {
+  const width = Math.max(0, Math.min(8, Number(spread) || 3.6));
+  return [
+    [-width, SPEAKER_HEIGHT, SPEAKER_Z],
+    [width, SPEAKER_HEIGHT, SPEAKER_Z],
+  ];
+}
+
+export function buildAcousticProfile(position, { speakerSpread = 3.6 } = {}) {
   const listener = point3(position, [0, 1.3, 20]);
+  const speakers = speakersAtSpread(speakerSpread);
   const lateralRatio = clamp(Math.abs(listener[0]) / AUDITORIUM_ACOUSTICS.halfWidth, 0, 1);
   const sideZone = Math.round(
     clamp(listener[0] / AUDITORIUM_ACOUSTICS.halfWidth, -1, 1) * 4,
@@ -55,7 +66,7 @@ export function buildAcousticProfile(position) {
     0,
     1,
   );
-  const direct = ACOUSTIC_SPEAKERS.map((speaker, channel) => {
+  const direct = speakers.map((speaker, channel) => {
     const speakerDistance = distance(listener, speaker);
     return {
       channel,
@@ -65,8 +76,8 @@ export function buildAcousticProfile(position) {
     };
   });
   const reflections = [];
-  for (let channel = 0; channel < ACOUSTIC_SPEAKERS.length; channel++) {
-    const speaker = ACOUSTIC_SPEAKERS[channel];
+  for (let channel = 0; channel < speakers.length; channel++) {
+    const speaker = speakers[channel];
     const directDistance = direct[channel].distance;
     for (const reflection of REFLECTION_KINDS) {
       const reflected = reflectedPoint(speaker, reflection.id, AUDITORIUM_ACOUSTICS);

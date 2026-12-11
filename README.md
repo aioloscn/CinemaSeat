@@ -136,11 +136,12 @@ resolves against the active `videos.json`; ambiguous titles return candidates wi
 the current video.
 
 Bilibili audio is routed through the guest preload into the same cinema-style graph as the
-local demo. The original stereo remains a full-level dry path; a lower-level spatial send adds
-two HRTF screen positions, geometry-based early reflections, distance-dependent air absorption,
-and a seat-aware convolution reverb. Seat flights move the spatial send and reflection paths
-continuously, while the room profile crossfades after the listener settles. This keeps B站
-source clarity while headphones still reveal the seat differences.
+local demo. It keeps a 55% original stereo bed, adds 60% HRTF direct sound from virtual
+speakers at `±6 m`, geometry-based early reflections at 65%, distance-dependent air
+absorption, and a seat-aware convolution reverb at 80%. Seat flights move the HRTF and
+reflection paths continuously, while the room profile crossfades after the listener settles.
+A 220 Hz low shelf and fixed loudness compensation add body without making the whole signal
+louder.
 The quality control reports the actual decoded resolution, not only Bilibili's selected QN.
 The preferred quality defaults to 1080P and is persisted with playback state; after a logged-in
 video becomes ready, the guest bridge waits for the quality menu and applies the preference.
@@ -148,6 +149,9 @@ A switch is confirmed only after `<video>.videoWidth/videoHeight` reach the requ
 Logged-out sessions show the actual low quality and mark restricted higher qualities with a
 login badge.
 When a video reaches its configured end, playback automatically advances to the next entry.
+If a source cannot load, exposes a fatal media error or makes no playback progress, CinemaSeat
+also advances automatically. It retries a complete playlist with backoff when every source is
+unavailable, so unattended playback never remains parked on a broken entry.
 On launch the app restores the last video and position in a paused state; it never starts
 playing until the play button is pressed. With no saved playback state, the screen stays
 black and the default catalog entry is not loaded until the user presses play or selects it.

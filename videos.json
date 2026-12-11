@@ -22,7 +22,8 @@
       "volume": 60,
       "sort": 90,
       "start": "2:00:03",
-      "end": "3:33:29"
+      "end": "3:33:29",
+      "lightsOnTime": "3:32:21"
     },
     {
       "title": "龙城岁月",
@@ -50,7 +51,6 @@
       "end": "4:08:54"
     },
     {
-      "display": false,
       "title": "A计划",
       "url": "https://www.bilibili.com/video/BV1j2W76MEAJ",
       "curtain": { "top": 10 },
@@ -67,14 +67,12 @@
       "end": "1:59:09"
     },
     {
-      "display": false,
       "title": "逃学威龙1",
       "url": "https://www.bilibili.com/video/BV1Cx3q6gEdp",
       "sort": 401,
       "end": "1:39:02"
     },
     {
-      "display": false,
       "title": "逃学威龙2",
       "url": "https://www.bilibili.com/video/BV1mb3C6aEhK",
       "sort": 501,
@@ -195,6 +193,7 @@
       "lightsOnTime": "1:42:37"
     },
     {
+      "display": true,
       "title": "少年包青天",
       "keywords": ["第一部", "第31-34集是一个单元，其他6集一个单元"],
       "platform": "local",

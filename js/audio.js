@@ -7,9 +7,12 @@ const SPEAKERS = [
   [SCREEN.width * 0.3, SCREEN_CENTER.y, 0.3],
 ];
 const CROSSFADE_SECONDS = 0.45;
-const DIRECT_SPATIAL_MIX = 0.2;
-const REFLECTION_SPATIAL_MIX = 0.3;
-const REVERB_SPATIAL_MIX = 0.55;
+const DRY_MIX = 0.55;
+const DIRECT_SPATIAL_MIX = 0.6;
+const REFLECTION_SPATIAL_MIX = 0.65;
+const REVERB_MIX = 0.8;
+const MAKEUP_GAIN = 1.45;
+const LOW_SHELF_GAIN = 1.5;
 
 function hashText(value) {
   let hash = 2166136261;
@@ -65,12 +68,18 @@ export class CinemaAudio {
     const source = context.createMediaElementSource(this.video);
     const splitter = context.createChannelSplitter(2);
     this.master = context.createGain();
-    this.master.gain.value = this.muted ? 0 : 1;
+    this.master.gain.value = this.muted ? 0 : MAKEUP_GAIN;
+    this.toneShelf = context.createBiquadFilter();
+    this.toneShelf.type = 'lowshelf';
+    this.toneShelf.frequency.value = 220;
+    this.toneShelf.gain.value = LOW_SHELF_GAIN;
+    this.dryMix = context.createGain();
+    this.dryMix.gain.value = DRY_MIX;
     this.directSpatialMix = context.createGain();
     this.directSpatialMix.gain.value = DIRECT_SPATIAL_MIX;
     this.reflectionSpatialMix = context.createGain();
     this.reflectionSpatialMix.gain.value = REFLECTION_SPATIAL_MIX;
-    source.connect(this.master);
+    source.connect(this.dryMix).connect(this.toneShelf);
     source.connect(splitter);
 
     this.directFilters = [];
@@ -95,8 +104,9 @@ export class CinemaAudio {
       this.directFilters.push(filter);
       this.directPanners.push(panner);
     }
-    this.directSpatialMix.connect(this.master);
-    this.reflectionSpatialMix.connect(this.master);
+    this.directSpatialMix.connect(this.toneShelf);
+    this.reflectionSpatialMix.connect(this.toneShelf);
+    this.toneShelf.connect(this.master);
 
     this.splitter = splitter;
     this.reflectionNodes = [];
@@ -105,7 +115,7 @@ export class CinemaAudio {
       const gain = context.createGain();
       gain.gain.value = 0;
       this.master.connect(convolver).connect(gain).connect(context.destination);
-      return { convolver, gain };
+      return { convolver, gain, targetGain: 0 };
     });
     this.analyser = context.createAnalyser();
     this.analyser.fftSize = 256;
@@ -244,9 +254,12 @@ export class CinemaAudio {
     active.convolver.buffer = this.roomResponse(profile.reverb);
     const now = this.context.currentTime;
     for (let index = 0; index < this.reverbSlots.length; index++) {
+      this.reverbSlots[index].targetGain = index === nextSlot
+        ? profile.reverb.wetGain
+        : 0;
       rampParam(
         this.reverbSlots[index].gain.gain,
-        index === nextSlot ? profile.reverb.wetGain * REVERB_SPATIAL_MIX : 0,
+        this.reverbSlots[index].targetGain * REVERB_MIX,
         now,
         CROSSFADE_SECONDS,
       );
@@ -259,7 +272,11 @@ export class CinemaAudio {
   setMuted(muted) {
     this.muted = muted;
     if (this.master) {
-      this.master.gain.setTargetAtTime(muted ? 0 : 1, this.context.currentTime, 0.05);
+      this.master.gain.setTargetAtTime(
+        muted ? 0 : MAKEUP_GAIN,
+        this.context.currentTime,
+        0.05,
+      );
     } else {
       this.video.muted = muted;
     }
@@ -297,7 +314,8 @@ export class CinemaAudio {
         this.up.z,
       );
     }
-    const profile = buildAcousticProfile([p.x, p.y, p.z]);
+    this.lastPosition = [p.x, p.y, p.z];
+    const profile = buildAcousticProfile(this.lastPosition, { speakerSpread: 6 });
     this.applyAcousticProfile(profile);
   }
 }

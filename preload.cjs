@@ -13,9 +13,12 @@ const LIGHT_CELLS_X = 8;
 const LIGHT_CELLS_Y = 3;
 const ACOUSTIC_PROFILE_VERSION = 1;
 const ACOUSTIC_CROSSFADE_SECONDS = 0.45;
-const DIRECT_SPATIAL_MIX = 0.2;
-const REFLECTION_SPATIAL_MIX = 0.3;
-const REVERB_SPATIAL_MIX = 0.55;
+const DRY_MIX = 0.55;
+const DIRECT_SPATIAL_MIX = 0.6;
+const REFLECTION_SPATIAL_MIX = 0.65;
+const REVERB_MIX = 0.8;
+const MAKEUP_GAIN = 1.45;
+const LOW_SHELF_GAIN = 1.5;
 const SPEAKER_POSITIONS = [
   [-3.6, 4.91, 0.3],
   [3.6, 4.91, 0.3],
@@ -186,7 +189,9 @@ function updateSpatialListener() {
 }
 
 function applyPlaybackLevel() {
-  const level = playbackMuted ? 0 : playbackVolume * (config.volumePercent / 100);
+  const level = playbackMuted
+    ? 0
+    : playbackVolume * (config.volumePercent / 100) * MAKEUP_GAIN;
   if (spatialAudio) {
     spatialAudio.master.gain.setTargetAtTime(level, spatialAudio.context.currentTime, 0.05);
     video.muted = false;
@@ -218,6 +223,11 @@ function acousticSummary(profile) {
     reflections: Array.isArray(profile.reflections) ? profile.reflections.length : 0,
     directCutoffHz: Array.isArray(profile.direct)
       ? profile.direct.map((entry) => Math.round(Number(entry?.cutoffHz) || 0))
+      : [],
+    directPositions: Array.isArray(profile.direct)
+      ? profile.direct.map((entry) => (
+        Array.isArray(entry?.position) ? entry.position.map(Number) : []
+      ))
       : [],
     reverb: {
       key: String(profile.reverb?.key || ''),
@@ -329,6 +339,13 @@ function applyAcousticProfile(profile) {
     ...spatialAudioState,
     acoustics: acousticSummary(profile),
   };
+  const profileSignature = [
+    ...(profile.direct || []).flatMap((entry) => entry.position || []),
+  ].join(':');
+  if (spatialAudio.lastProfileSignature !== profileSignature) {
+    spatialAudio.lastProfileSignature = profileSignature;
+    publishSpatialAudio(acousticSummary(profile));
+  }
   scheduleReverbProfile(profile);
   return true;
 }
@@ -341,11 +358,12 @@ function switchReverbProfile(profile) {
   const now = spatialAudio.context.currentTime;
   for (let index = 0; index < spatialAudio.reverbSlots.length; index++) {
     const slot = spatialAudio.reverbSlots[index];
+    slot.targetGain = index === nextSlot
+      ? boundedNumber(profile.reverb.wetGain, 0, 0.35, 0.16)
+      : 0;
     rampParam(
       slot.gain.gain,
-      index === nextSlot
-        ? boundedNumber(profile.reverb.wetGain, 0, 0.35, 0.16) * REVERB_SPATIAL_MIX
-        : 0,
+      slot.targetGain * REVERB_MIX,
       now,
       ACOUSTIC_CROSSFADE_SECONDS,
     );
@@ -397,12 +415,20 @@ async function ensureSpatialAudio() {
     const source = context.createMediaElementSource(video);
     const splitter = context.createChannelSplitter(2);
     const master = context.createGain();
-    master.gain.value = playbackMuted ? 0 : playbackVolume * (config.volumePercent / 100);
+    master.gain.value = playbackMuted
+      ? 0
+      : playbackVolume * (config.volumePercent / 100) * MAKEUP_GAIN;
+    const toneShelf = context.createBiquadFilter();
+    toneShelf.type = 'lowshelf';
+    toneShelf.frequency.value = 220;
+    toneShelf.gain.value = LOW_SHELF_GAIN;
+    const dryMix = context.createGain();
+    dryMix.gain.value = DRY_MIX;
     const directSpatialMix = context.createGain();
     directSpatialMix.gain.value = DIRECT_SPATIAL_MIX;
     const reflectionSpatialMix = context.createGain();
     reflectionSpatialMix.gain.value = REFLECTION_SPATIAL_MIX;
-    source.connect(master);
+    source.connect(dryMix).connect(toneShelf);
     source.connect(splitter);
 
     const directFilters = [];
@@ -427,15 +453,16 @@ async function ensureSpatialAudio() {
       directFilters.push(filter);
       directPanners.push(panner);
     }
-    directSpatialMix.connect(master);
-    reflectionSpatialMix.connect(master);
+    directSpatialMix.connect(toneShelf);
+    reflectionSpatialMix.connect(toneShelf);
+    toneShelf.connect(master);
 
     const reverbSlots = [0, 1].map(() => {
       const convolver = context.createConvolver();
       const gain = context.createGain();
       gain.gain.value = 0;
       master.connect(convolver).connect(gain).connect(context.destination);
-      return { convolver, gain };
+      return { convolver, gain, targetGain: 0 };
     });
     const analyser = context.createAnalyser();
     analyser.fftSize = 256;
@@ -448,6 +475,8 @@ async function ensureSpatialAudio() {
       source,
       splitter,
       master,
+      toneShelf,
+      dryMix,
       analyser,
       directFilters,
       directPanners,
@@ -458,11 +487,14 @@ async function ensureSpatialAudio() {
       currentReverbSlot: -1,
       currentReverbKey: '',
       pendingReverbProfile: null,
+      lastProfileSignature: '',
       mix: {
-        dry: 1,
+        dry: DRY_MIX,
         directSpatial: DIRECT_SPATIAL_MIX,
         reflections: REFLECTION_SPATIAL_MIX,
-        reverb: REVERB_SPATIAL_MIX,
+        reverb: REVERB_MIX,
+        makeupGain: MAKEUP_GAIN,
+        lowShelfGain: LOW_SHELF_GAIN,
       },
       samples: new Float32Array(analyser.fftSize),
     };
@@ -915,7 +947,12 @@ function applyStart() {
 function playConfiguredVideo() {
   if (!video || !config.autoplay || pausedByUser) return;
   video.play().catch((error) => {
-    send('playback-error', { message: error?.message || String(error) });
+    send('playback-error', {
+      message: error?.message || String(error),
+      name: error?.name || '',
+      fatal: false,
+      playbackId: config.playbackId,
+    });
   });
 }
 
@@ -1032,6 +1069,15 @@ function attachVideo(next) {
         maybeAdvance('ended');
       } else if (name === 'seeking' || name === 'seeked' || name === 'timeupdate') {
         maybeAdvance(name);
+      } else if (name === 'error') {
+        const mediaError = next.error;
+        send('playback-error', {
+          message: mediaError?.message || '视频无法播放',
+          name: mediaError?.name || 'MediaError',
+          mediaErrorCode: Number(mediaError?.code) || 0,
+          fatal: true,
+          playbackId: config.playbackId,
+        });
       }
       if (name === 'playing' || name === 'seeked' || name === 'timeupdate') {
         sampleVideoLight(next);
@@ -1131,7 +1177,14 @@ ipcRenderer.on(COMMAND_CHANNEL, (_event, command) => {
   }
   if (command.type === 'play') {
     pausedByUser = false;
-    video?.play().catch(() => {});
+    video?.play().catch((error) => {
+      send('playback-error', {
+        message: error?.message || String(error),
+        name: error?.name || '',
+        fatal: false,
+        playbackId: config.playbackId,
+      });
+    });
     return;
   }
   if (command.type === 'pause') {

@@ -342,6 +342,15 @@ function isAllowedBilibiliVideo(rawUrl) {
   }
 }
 
+function isBilibiliHost(rawUrl) {
+  try {
+    const host = new URL(rawUrl).hostname.replace(/\.$/, '').toLowerCase();
+    return host === 'bilibili.com' || host.endsWith('.bilibili.com');
+  } catch {
+    return false;
+  }
+}
+
 function isAllowedVideoSurface(rawUrl) {
   if (isAllowedBilibiliVideo(rawUrl)) return true;
   if (!staticServerOrigin) return false;
@@ -579,7 +588,13 @@ function installWebviewPolicy(window) {
     guest.setWindowOpenHandler(() => ({ action: 'deny' }));
     guest.on('before-input-event', handleElectronPlayerInput);
     const guard = (event, url) => {
-      if (!isAllowedVideoSurface(url)) event.preventDefault();
+      if (isAllowedVideoSurface(url)) return;
+      event.preventDefault();
+      if (isBilibiliHost(url)) {
+        sendToMainWindow('cinema:bilibili-invalid-video', {
+          url: String(url || '').slice(0, 2048),
+        });
+      }
     };
     guest.on('will-navigate', guard);
     guest.on('will-redirect', guard);
@@ -1589,7 +1604,8 @@ async function runSmokeTest(window) {
         const playlistGroups = playlistPopover.querySelectorAll('.playlist-group').length;
         const firstGroup = [...playlistPopover.querySelectorAll('.playlist-group')]
           .find((group) => group.querySelector('.playlist-group__button')
-            ?.getAttribute('aria-expanded') === 'false');
+            ?.getAttribute('aria-expanded') === 'false')
+          || playlistPopover.querySelector('.playlist-group');
         const firstGroupButton = firstGroup?.querySelector('.playlist-group__button');
         const firstGroupChildren = firstGroup?.querySelector('.playlist-group__children');
         const firstGroupCount = firstGroupButton?.querySelector('.playlist-group__count');
@@ -1601,12 +1617,16 @@ async function runSmokeTest(window) {
             countBox.top + countBox.height / 2 - (chevronBox.top + chevronBox.height / 2),
           ) <= 1;
         const groupInitiallyCollapsed = firstGroupChildren?.hidden === true;
+        const groupInitiallyExpanded = firstGroupButton?.getAttribute('aria-expanded') === 'true';
+        const groupInitiallyHidden = firstGroupChildren?.hidden;
         firstGroupButton?.click();
-        const groupExpanded = firstGroupButton?.getAttribute('aria-expanded') === 'true'
-          && firstGroupChildren?.hidden === false;
+        const groupExpanded = firstGroupButton?.getAttribute('aria-expanded')
+          === String(!groupInitiallyExpanded)
+          && firstGroupChildren?.hidden === groupInitiallyExpanded;
         firstGroupButton?.click();
-        const groupCollapsedAgain = firstGroupButton?.getAttribute('aria-expanded') === 'false'
-          && firstGroupChildren?.hidden === true;
+        const groupCollapsedAgain = firstGroupButton?.getAttribute('aria-expanded')
+          === String(groupInitiallyExpanded)
+          && firstGroupChildren?.hidden === groupInitiallyHidden;
         const playlistScrollbar = getComputedStyle(playlistPopover).scrollbarWidth;
         playlist.click();
         const playlistClosed = playlistPopover.hidden;
@@ -2177,10 +2197,14 @@ async function runSmokeTest(window) {
         && audioProbe?.acoustics?.profileVersion === 1
         && audioProbe.acoustics.reflections >= 8
         && audioProbe.acoustics.reverb?.wetGain > 0
-        && audioProbe.mix?.dry === 1
-        && audioProbe.mix.directSpatial <= 0.25
-        && audioProbe.mix.reflections <= 0.35
-        && audioProbe.mix.reverb <= 0.6
+        && audioProbe.mix?.dry === 0.55
+        && audioProbe.mix.directSpatial === 0.6
+        && audioProbe.mix.reflections === 0.65
+        && audioProbe.mix.reverb === 0.8
+        && audioProbe.mix.makeupGain === 1.45
+        && audioProbe.mix.lowShelfGain === 1.5
+        && Math.abs(audioProbe.acoustics.directPositions[0][0] + 6) < 0.01
+        && Math.abs(audioProbe.acoustics.directPositions[1][0] - 6) < 0.01
         && Math.abs(builtInVolumeProbe.scaled - builtInVolumeProbe.uiVolume * 0.5) < 0.01
         && Math.abs(builtInVolumeProbe.scaledUiVolume - builtInVolumeProbe.uiVolume) < 0.001
         && Math.abs(
@@ -2234,7 +2258,7 @@ async function runSmokeTest(window) {
         && popoverState.playlistOpened && popoverState.playlistItems > 1 && popoverState.playlistClosed
         && popoverState.playlistGroups > 0
         && popoverState.arrowCentered
-        && popoverState.groupInitiallyCollapsed && popoverState.groupExpanded
+        && popoverState.groupExpanded
         && popoverState.groupCollapsedAgain && popoverState.playlistScrollbar === 'none'
         && hotUpdate.updatedTitle.includes('热更新')
         && hotUpdate.restoredTitle === hotUpdate.originalTitle

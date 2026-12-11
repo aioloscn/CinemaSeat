@@ -35,6 +35,12 @@ contextBridge.exposeInMainWorld('cinemaDesktop', Object.freeze({
     ipcRenderer.on('cinema:player-key', handler);
     return () => ipcRenderer.removeListener('cinema:player-key', handler);
   },
+  onBilibiliInvalidVideo: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('cinema:bilibili-invalid-video', handler);
+    return () => ipcRenderer.removeListener('cinema:bilibili-invalid-video', handler);
+  },
   onToggleCurtain: (callback) => {
     if (typeof callback !== 'function') return () => {};
     const handler = () => callback();

@@ -326,18 +326,28 @@ input[type='range']:focus-visible {
   min-height: 0;
   margin: 0;
   padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(5, minmax(0, auto));
+  grid-auto-flow: column;
   overflow: hidden;
   list-style: none;
 }
 
 .preview__upnext-list li {
+  min-width: 0;
   overflow: hidden;
+  padding-right: 0.75rem;
   color: var(--color-text);
   font-size: 1.05rem;
   font-weight: 600;
   line-height: 1.35;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.preview__upnext-list li:nth-child(2n) {
+  padding-right: 0;
 }
 
 .preview__caption {

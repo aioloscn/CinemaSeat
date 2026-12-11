@@ -21,8 +21,8 @@ import {
   BilibiliPlayer,
   curtainHasMasks,
   curtainClipPath,
-  cyclicPlaylistTail,
   hasReachedLightsOnTime,
+  previewPlaylistQueue,
 } from './player.js';
 
 const $ = (selector) => document.querySelector(selector);
@@ -875,7 +875,7 @@ async function start() {
   const syncPreviewQueue = () => {
     const sources = bilibiliPlayer?.sources || [];
     const current = Number(bilibiliPlayer?.sourceIndex) || 0;
-    const upcoming = cyclicPlaylistTail(sources, current);
+    const upcoming = previewPlaylistQueue(sources, current);
     const signature = `${current}\u0000${upcoming
       .map((source) => `${source.id}\u0000${source.itemTitle}\u0000${source.title}`)
       .join('\u0001')}`;
@@ -1224,6 +1224,10 @@ async function start() {
         else previewFrameStats.rejected += 1;
       },
       onVideoReady: () => hidePlayerLoading(),
+      onPlaybackFailure: ({ source }) => {
+        const title = String(source?.title || '当前视频');
+        toast(`${title}无法播放，正在自动切换下一场`, 3500);
+      },
     });
     bilibiliPlayer = player;
     try {

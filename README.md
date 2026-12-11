@@ -55,8 +55,9 @@ npm start
 `npm run smoke:local` 会实际加载配置中的第一部本地视频并校验 1080P、起点播放和采光，
 截图写入 `%TEMP%\cinema-seat-local-smoke.png`。
 
-Video sources are read from `videos.json`. It supports flat B站 video entries and
-`items` lists with `page`, `start` and `end`, matching the existing B站 video catalog shape.
+Video sources are read from `videos.json`. It supports flat B站 video entries, Bangumi
+`/bangumi/play/ss…` or `/bangumi/play/ep…` pages, and `items` lists with `page`, `start` and
+`end`, matching the existing B站 video catalog shape.
 An optional `keywords` field can hold same-title disambiguation terms as an array (or a
 comma-separated string); collection-level keywords are inherited by every item. The AI
 anchor bridge receives the current entry's keywords with the playback snapshot.
@@ -69,6 +70,9 @@ temporary 10% top curtain; configured videos use their configured shape.
 An optional `lightsOnTime` field raises the house lights when the video reaches that media
 time and keeps them on for the rest of that entry, for example `"lightsOnTime": "1:52:00"`.
 It uses the same timeline as `start` and `end` and is inherited by collection items.
+An optional `volume` percentage (0–100) applies a built-in source attenuation without
+changing the persisted cinema volume shown in the HUD. Set it at the catalog root as a
+default, or on a source/item to override it: UI 90% with source volume 80 outputs 72%.
 Local MP4 collections use `"platform": "local"` and a filesystem `path` on each item.
 They are streamed by the local range server, skip the B站 login and quality flow, and report
 their native 1080P picture directly in the HUD.
@@ -125,9 +129,11 @@ the real audience remains empty while CinemaSeat reconnects in the
 background. The bridge can be overridden with `CINEMA_SEAT_BACKEND_WS_URL`.
 
 Bilibili audio is routed through the guest preload into the same cinema-style graph as the
-local demo: split stereo speakers behind the screen, HRTF panners, and a short convolution
-reverb. The guest receives the cinema camera position and orientation through IPC, so the
-listener follows seat flights and view changes. Headphones show the spatial effect best.
+local demo. The original stereo remains a full-level dry path; a lower-level spatial send adds
+two HRTF screen positions, geometry-based early reflections, distance-dependent air absorption,
+and a seat-aware convolution reverb. Seat flights move the spatial send and reflection paths
+continuously, while the room profile crossfades after the listener settles. This keeps B站
+source clarity while headphones still reveal the seat differences.
 The quality control reports the actual decoded resolution, not only Bilibili's selected QN.
 The preferred quality defaults to 1080P and is persisted with playback state; after a logged-in
 video becomes ready, the guest bridge waits for the quality menu and applies the preference.

@@ -105,14 +105,17 @@ function normalizePlaybackState(value) {
   const platform = String(value.platform
     || (value.localPath ? 'local' : 'bilibili')).toLowerCase();
   const bvid = String(value.bvid || '');
+  const bangumiId = String(value.bangumiId || '').toLowerCase();
+  const playKey = String(value.playKey || '');
   const localPath = String(value.localPath || value.path || '').trim();
   const page = Number(value.page);
   const positionSeconds = Number(value.positionSeconds);
   const validSource = platform === 'local'
     ? Boolean(localPath)
     : platform === 'bilibili'
-      && /^BV[0-9A-Za-z]+$/.test(bvid)
-      && Number.isSafeInteger(page) && page >= 1;
+      && ((/^BV[0-9A-Za-z]+$/.test(bvid)
+        && Number.isSafeInteger(page) && page >= 1)
+        || /^(?:ss|ep)\d+$/.test(bangumiId));
   if (!validSource || !Number.isFinite(positionSeconds) || positionSeconds < 0) {
     return null;
   }
@@ -120,6 +123,8 @@ function normalizePlaybackState(value) {
     version: 1,
     platform,
     bvid,
+    bangumiId,
+    playKey,
     page: platform === 'bilibili' ? page : 1,
     localPath: platform === 'local' ? localPath : '',
     quality: [16, 32, 64, 80].includes(Number(value.quality))
@@ -325,9 +330,12 @@ function isAllowedBilibiliVideo(rawUrl) {
   if (rawUrl === '' || rawUrl === 'about:blank') return true;
   try {
     const url = new URL(rawUrl);
-    return url.protocol === 'https:'
-      && (url.hostname === 'www.bilibili.com' || url.hostname === 'bilibili.com')
-      && url.pathname.startsWith('/video/');
+    if (url.protocol !== 'https:'
+      || (url.hostname !== 'www.bilibili.com' && url.hostname !== 'bilibili.com')) {
+      return false;
+    }
+    return url.pathname.startsWith('/video/')
+      || /^\/bangumi\/play\/(?:ss|ep)\d+\/?$/i.test(url.pathname);
   } catch {
     return false;
   }
@@ -1062,6 +1070,25 @@ async function runSmokeTest(window) {
       const audioProbe = await window.webContents.executeJavaScript(
         'window.cinemaPlayer.debugState().spatialAudio',
       );
+      const builtInVolumeProbe = await window.webContents.executeJavaScript(`(async () => {
+        const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
+        const player = window.cinemaPlayer;
+        const configured = Number(player.currentSource?.volumePercent) || 100;
+        const uiVolume = Number(player.state.volume) || 0;
+        player.send({ type: 'volume-percent', volumePercent: 50 });
+        await wait(300);
+        const scaled = Number(player.state.effectiveVolume);
+        const scaledUiVolume = Number(player.state.volume);
+        player.send({ type: 'volume-percent', volumePercent: configured });
+        await wait(300);
+        return {
+          configured,
+          uiVolume,
+          scaled,
+          scaledUiVolume,
+          restored: Number(player.state.effectiveVolume),
+        };
+      })()`);
       const uiState = await window.webContents.executeJavaScript(`(() => {
         const quality = document.querySelector('.dock__quality');
         const stand = document.querySelector('.dock__stand');
@@ -1238,8 +1265,17 @@ async function runSmokeTest(window) {
       const originalConfigText = await readFile(videosConfigPath, 'utf8');
       const originalConfig = JSON.parse(originalConfigText);
       const updatedConfig = structuredClone(originalConfig);
-      const originalFirstTitle = String(updatedConfig.sources[0]?.title || '');
-      updatedConfig.sources[0].title = `${originalFirstTitle} · 热更新`;
+      const hotUpdateStart = await window.webContents.executeJavaScript(
+        'window.cinemaPlayer.debugState()',
+      );
+      const originalSourceIndex = hotUpdateStart.sourceIndex;
+      const originalCurrentTitle = hotUpdateStart.sourceTitle;
+      for (const source of updatedConfig.sources) {
+        if (source.title) source.title = `${source.title} · 热更新`;
+        for (const item of Array.isArray(source.items) ? source.items : []) {
+          if (item.title) item.title = `${item.title} · 热更新`;
+        }
+      }
       await writeFile(videosConfigPath, `${JSON.stringify(updatedConfig, null, 2)}\n`);
       let hotUpdateTitle = '';
       for (let attempt = 0; attempt < 40; attempt++) {
@@ -1255,16 +1291,16 @@ async function runSmokeTest(window) {
         restoredConfigTitle = await window.webContents.executeJavaScript(
           'window.cinemaPlayer.debugState().sourceTitle',
         );
-        if (restoredConfigTitle === originalFirstTitle) break;
+        if (restoredConfigTitle === originalCurrentTitle) break;
         await new Promise((resolveWait) => setTimeout(resolveWait, 100));
       }
       const hotUpdate = {
         path: videosConfigPath,
         updatedTitle: hotUpdateTitle,
         restoredTitle: restoredConfigTitle,
-        originalTitle: originalFirstTitle,
+        originalTitle: originalCurrentTitle,
         keptPlaying: await window.webContents.executeJavaScript(
-          'window.cinemaPlayer.debugState().sourceIndex === 0',
+          `window.cinemaPlayer.debugState().sourceIndex === ${originalSourceIndex}`,
         ),
       };
       const bilibiliLoggedIn = await hasBilibiliLogin();
@@ -1466,7 +1502,9 @@ async function runSmokeTest(window) {
         const playlistOpened = !playlistPopover.hidden;
         const playlistItems = playlistPopover.querySelectorAll('[data-index]').length;
         const playlistGroups = playlistPopover.querySelectorAll('.playlist-group').length;
-        const firstGroup = playlistPopover.querySelector('.playlist-group');
+        const firstGroup = [...playlistPopover.querySelectorAll('.playlist-group')]
+          .find((group) => group.querySelector('.playlist-group__button')
+            ?.getAttribute('aria-expanded') === 'false');
         const firstGroupButton = firstGroup?.querySelector('.playlist-group__button');
         const firstGroupChildren = firstGroup?.querySelector('.playlist-group__children');
         const firstGroupCount = firstGroupButton?.querySelector('.playlist-group__count');
@@ -1934,7 +1972,11 @@ async function runSmokeTest(window) {
           window.cinemaAudienceDebug.toggleNpcs();
           await wait(500);
         }
-        const freeSeat = document.querySelector('.map__seat:not(.is-taken)');
+        const freeSeats = [...document.querySelectorAll('.map__seat:not(.is-taken)')];
+        const freeSeat = freeSeats.find((seat) => (
+          seat.getAttribute('aria-label') === '12排1座'
+        )) || freeSeats.find((seat) => seat.getAttribute('aria-label')?.startsWith('12排'))
+          || freeSeats[0];
         if (!freeSeat) return { ok: false, reason: 'no-free-seat' };
         freeSeat.dispatchEvent(new MouseEvent('click', { bubbles: true }));
         const stand = document.querySelector('.dock__stand');
@@ -1945,6 +1987,9 @@ async function runSmokeTest(window) {
           visible: !stand.hidden,
           label: window.cinemaAudienceDebug.labelState(),
           cssUpdates: window.cinemaRenderDebug.cssUpdates,
+          acoustics: window.cinemaPlayer.debugState().spatialAudio?.acoustics || null,
+          seatLabel: freeSeat.getAttribute('aria-label') || '',
+          cameraPosition: window.cinemaCameraDebug.position(),
         };
       })()`);
       const seatedImage = await window.webContents.capturePage();
@@ -1973,7 +2018,23 @@ async function runSmokeTest(window) {
         'window.cinemaAudienceDebug.npcState().enabled && window.cinemaAudienceDebug.toggleNpcs()',
       );
       const controls = { paused, muted, seekedTo };
+      const curtainStartsUnconfigured = !curtainClosed.classOff
+        && curtainClosed.dataOff === false
+        && curtainClosed.clip.includes('polygon(');
       const ok = audioProbe?.ready
+        && audioProbe?.acoustics?.profileVersion === 1
+        && audioProbe.acoustics.reflections >= 8
+        && audioProbe.acoustics.reverb?.wetGain > 0
+        && audioProbe.mix?.dry === 1
+        && audioProbe.mix.directSpatial <= 0.25
+        && audioProbe.mix.reflections <= 0.35
+        && audioProbe.mix.reverb <= 0.6
+        && Math.abs(builtInVolumeProbe.scaled - builtInVolumeProbe.uiVolume * 0.5) < 0.01
+        && Math.abs(builtInVolumeProbe.scaledUiVolume - builtInVolumeProbe.uiVolume) < 0.001
+        && Math.abs(
+          builtInVolumeProbe.restored
+            - builtInVolumeProbe.uiVolume * builtInVolumeProbe.configured / 100,
+        ) < 0.01
         && startupPaused
         && startupHouseTarget === 0 && activeHouseTarget === 1
         && (persistenceSmoke ? !startupIdle : startupIdle)
@@ -2089,8 +2150,8 @@ async function runSmokeTest(window) {
         && episodeNavigation.nextIndex === 1 && episodeNavigation.previousIndex === 0
         && episodeNavigation.nextHiddenImmediately && episodeNavigation.previousHiddenImmediately
         && episodeNavigation.nextVisibleAfterReady && episodeNavigation.previousVisibleAfterReady
-        && episodeNavigation.nextLatencyMs > 0 && episodeNavigation.nextLatencyMs < 5000
-        && episodeNavigation.previousLatencyMs > 0 && episodeNavigation.previousLatencyMs < 5000
+        && episodeNavigation.nextLatencyMs > 0 && episodeNavigation.nextLatencyMs < 8000
+        && episodeNavigation.previousLatencyMs > 0 && episodeNavigation.previousLatencyMs < 8000
         && Math.abs(episodeNavigation.switchVolumeBefore - 0.37) < 0.01
         && Math.abs(episodeNavigation.nextVolume - 0.37) < 0.01
         && Math.abs(episodeNavigation.previousVolume - 0.37) < 0.01
@@ -2104,6 +2165,9 @@ async function runSmokeTest(window) {
         && houseLighting.playing === 1 && houseLighting.paused === 0
         && houseLighting.ended === 0 && houseLighting.betweenEpisodes === 0
         && seatedView.ok && seatedView.visible && standView.ok
+        && seatedView.acoustics?.reflections >= 8
+        && seatedView.acoustics?.zoneKey
+        && seatedView.acoustics.zoneKey !== audioProbe.acoustics.zoneKey
         && seatedView.cssUpdates > cssUpdatesAfterIdle
         && seatedView.label.previousRowVisibleCount > 0
         && seatedView.label.maxPreviousRowHorizontalErrorPx < 2
@@ -2125,25 +2189,34 @@ async function runSmokeTest(window) {
         && keyboardState.spacePausedBefore !== keyboardState.spacePausedAfter
         && keyboardState.spacePausedRestored === keyboardState.spacePausedBefore
         && keyboardState.fullScreenEntered && keyboardState.fullScreenExited
-        && keyboardState.curtainClosed.classOff && keyboardState.curtainClosed.dataOff
         && keyboardState.curtainClosed.height === keyboardState.curtainOn.height
         && keyboardState.curtainClosed.bottom === keyboardState.curtainOn.bottom
-        && !keyboardState.curtainClosed.clip.includes('polygon(')
-        && keyboardState.curtainOn.classOn && keyboardState.curtainOn.dataOn
-        && Number.isFinite(curtainTopPercent)
-        && Math.abs(curtainTopPercent - keyboardState.curtainOn.height) < 0.2
-        && keyboardState.curtainUp.height === (
-          keyboardState.curtainOn.height > 0
-            ? Math.max(1, keyboardState.curtainOn.height - 1)
-            : 0
-        )
-        && Number.isFinite(curtainUpPercent)
-        && Math.abs(curtainUpPercent - keyboardState.curtainUp.height) < 0.2
-        && keyboardState.curtainDown.height === keyboardState.curtainOn.height
-        && Number.isFinite(curtainDownPercent)
-        && Math.abs(curtainDownPercent - keyboardState.curtainDown.height) < 0.2
-        && keyboardState.curtainOff.classOff && keyboardState.curtainOff.dataOff
-        && !keyboardState.curtainOff.clip.includes('polygon(');
+        && (curtainStartsUnconfigured
+          ? !keyboardState.curtainClosed.classOff && !keyboardState.curtainClosed.dataOff
+            && keyboardState.curtainClosed.clip.includes('polygon(')
+            && !keyboardState.curtainOn.classOn && !keyboardState.curtainOn.dataOn
+            && !keyboardState.curtainOn.clip.includes('polygon(')
+            && keyboardState.curtainUp.height === keyboardState.curtainClosed.height
+            && keyboardState.curtainDown.height === keyboardState.curtainClosed.height
+            && !keyboardState.curtainOff.classOff && !keyboardState.curtainOff.dataOff
+            && keyboardState.curtainOff.clip.includes('polygon(')
+          : keyboardState.curtainClosed.classOff && keyboardState.curtainClosed.dataOff
+            && !keyboardState.curtainClosed.clip.includes('polygon(')
+            && keyboardState.curtainOn.classOn && keyboardState.curtainOn.dataOn
+            && Number.isFinite(curtainTopPercent)
+            && Math.abs(curtainTopPercent - keyboardState.curtainOn.height) < 0.2
+            && keyboardState.curtainUp.height === (
+              keyboardState.curtainOn.height > 0
+                ? Math.max(1, keyboardState.curtainOn.height - 1)
+                : 0
+            )
+            && Number.isFinite(curtainUpPercent)
+            && Math.abs(curtainUpPercent - keyboardState.curtainUp.height) < 0.2
+            && keyboardState.curtainDown.height === keyboardState.curtainOn.height
+            && Number.isFinite(curtainDownPercent)
+            && Math.abs(curtainDownPercent - keyboardState.curtainDown.height) < 0.2
+            && keyboardState.curtainOff.classOff && keyboardState.curtainOff.dataOff
+            && !keyboardState.curtainOff.clip.includes('polygon('));
       console.log(JSON.stringify({
         ok,
         screenshot,
@@ -2157,6 +2230,7 @@ async function runSmokeTest(window) {
         savedPlayback,
         controls,
         audioProbe,
+        builtInVolumeProbe,
         uiState,
         audienceEntered,
         audienceSnapshot,

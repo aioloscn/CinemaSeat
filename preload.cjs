@@ -11,6 +11,11 @@ const PREVIEW_FRAME_WIDTH = 320;
 const PREVIEW_FRAME_HEIGHT = 180;
 const LIGHT_CELLS_X = 8;
 const LIGHT_CELLS_Y = 3;
+const ACOUSTIC_PROFILE_VERSION = 1;
+const ACOUSTIC_CROSSFADE_SECONDS = 0.45;
+const DIRECT_SPATIAL_MIX = 0.2;
+const REFLECTION_SPATIAL_MIX = 0.3;
+const REVERB_SPATIAL_MIX = 0.55;
 const SPEAKER_POSITIONS = [
   [-3.6, 4.91, 0.3],
   [3.6, 4.91, 0.3],
@@ -26,6 +31,7 @@ let config = {
   preferredQuality: 80,
   requestQuality: false,
   volume: 1,
+  volumePercent: 100,
   muted: false,
   previewCapture: false,
 };
@@ -57,17 +63,21 @@ let previewTimer = 0;
 let previewFrameSequence = 0;
 let previewCaptureActive = false;
 let spatialAudio = null;
+let reverbProfileTimer = 0;
 let spatialAudioState = {
   ready: false,
   contextState: null,
   panningModel: 'HRTF',
   error: null,
   level: 0,
+  acoustics: null,
+  mix: null,
 };
 let listenerPose = {
   position: [0, 0, 0],
   forward: [0, 0, -1],
   up: [0, 1, 0],
+  acoustics: null,
 };
 
 function send(type, payload = {}) {
@@ -82,16 +92,73 @@ function finiteTime(value) {
   return Number.isFinite(number) && number >= 0 ? number : null;
 }
 
-function roomResponse(context) {
-  const length = Math.floor(context.sampleRate * 1.1);
+function hashText(value) {
+  let hash = 2166136261;
+  for (const character of String(value || '')) {
+    hash ^= character.codePointAt(0);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+function seededNoise(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = Math.imul(state, 1664525) + 1013904223;
+    return (state >>> 0) / 2147483648 - 1;
+  };
+}
+
+function roomResponse(context, reverb = {}) {
+  const sampleRate = context.sampleRate;
+  const decaySeconds = Math.max(0.65, Math.min(2.2, Number(reverb.decaySeconds) || 1.3));
+  const predelaySeconds = Math.max(0, Math.min(0.06, Number(reverb.predelaySeconds) || 0.012));
+  const dampingHz = Math.max(1800, Math.min(20000, Number(reverb.dampingHz) || 7000));
+  const balance = Math.max(-0.15, Math.min(0.15, Number(reverb.balance) || 0));
+  const startSample = Math.floor(sampleRate * predelaySeconds);
+  const length = Math.min(
+    Math.ceil(sampleRate * 2.2),
+    Math.ceil(sampleRate * (predelaySeconds + decaySeconds + 0.12)),
+  );
   const buffer = context.createBuffer(2, length, context.sampleRate);
   for (let channel = 0; channel < 2; channel++) {
     const data = buffer.getChannelData(channel);
-    for (let i = 0; i < length; i++) {
-      data[i] = (Math.random() * 2 - 1) * (1 - i / length) ** 3.2;
+    const random = seededNoise(hashText(`${reverb.key || 'room'}:${channel}`));
+    const channelGain = channel === 0 ? 1 + balance : 1 - balance;
+    const smoothing = 1 - Math.exp(-2 * Math.PI * dampingHz / sampleRate);
+    const decay = Math.log(1_000_000) / decaySeconds;
+    let filtered = 0;
+    for (let i = startSample; i < length; i++) {
+      const elapsed = (i - startSample) / sampleRate;
+      const noise = random();
+      filtered += smoothing * (noise - filtered);
+      const fadeIn = Math.min(1, elapsed / 0.02);
+      data[i] = filtered
+        * Math.exp(-decay * elapsed)
+        * fadeIn
+        * channelGain
+        * 0.72;
     }
   }
   return buffer;
+}
+
+function smoothParam(param, value, now, timeConstant = 0.025) {
+  if (!param || !Number.isFinite(value)) return;
+  param.cancelScheduledValues(now);
+  param.setTargetAtTime(value, now, timeConstant);
+}
+
+function rampParam(param, value, now, duration) {
+  if (!param || !Number.isFinite(value)) return;
+  param.cancelScheduledValues(now);
+  param.setValueAtTime(param.value, now);
+  param.linearRampToValueAtTime(value, now + duration);
+}
+
+function boundedNumber(value, min, max, fallback) {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.max(min, Math.min(max, number)) : fallback;
 }
 
 function updateSpatialListener() {
@@ -102,23 +169,24 @@ function updateSpatialListener() {
   const [ux, uy, uz] = listenerPose.up;
   const now = spatialAudio.context.currentTime;
   if (listener.positionX) {
-    listener.positionX.setValueAtTime(x, now);
-    listener.positionY.setValueAtTime(y, now);
-    listener.positionZ.setValueAtTime(z, now);
-    listener.forwardX.setValueAtTime(fx, now);
-    listener.forwardY.setValueAtTime(fy, now);
-    listener.forwardZ.setValueAtTime(fz, now);
-    listener.upX.setValueAtTime(ux, now);
-    listener.upY.setValueAtTime(uy, now);
-    listener.upZ.setValueAtTime(uz, now);
+    smoothParam(listener.positionX, x, now);
+    smoothParam(listener.positionY, y, now);
+    smoothParam(listener.positionZ, z, now);
+    smoothParam(listener.forwardX, fx, now);
+    smoothParam(listener.forwardY, fy, now);
+    smoothParam(listener.forwardZ, fz, now);
+    smoothParam(listener.upX, ux, now);
+    smoothParam(listener.upY, uy, now);
+    smoothParam(listener.upZ, uz, now);
   } else {
     listener.setPosition(x, y, z);
     listener.setOrientation(fx, fy, fz, ux, uy, uz);
   }
+  applyAcousticProfile(listenerPose.acoustics);
 }
 
 function applyPlaybackLevel() {
-  const level = playbackMuted ? 0 : playbackVolume;
+  const level = playbackMuted ? 0 : playbackVolume * (config.volumePercent / 100);
   if (spatialAudio) {
     spatialAudio.master.gain.setTargetAtTime(level, spatialAudio.context.currentTime, 0.05);
     video.muted = false;
@@ -127,17 +195,190 @@ function applyPlaybackLevel() {
   }
   if (video) {
     video.muted = playbackMuted;
-    video.volume = playbackVolume;
+    video.volume = playbackVolume * (config.volumePercent / 100);
   }
 }
 
 function disposeSpatialAudio() {
   if (!spatialAudio) return;
+  clearTimeout(reverbProfileTimer);
+  reverbProfileTimer = 0;
   try {
     spatialAudio.source.disconnect();
   } catch {}
   spatialAudio.context.close().catch(() => {});
   spatialAudio = null;
+}
+
+function acousticSummary(profile) {
+  if (!profile || profile.version !== ACOUSTIC_PROFILE_VERSION) return null;
+  return {
+    profileVersion: profile.version,
+    zoneKey: String(profile.seat?.zoneKey || ''),
+    reflections: Array.isArray(profile.reflections) ? profile.reflections.length : 0,
+    directCutoffHz: Array.isArray(profile.direct)
+      ? profile.direct.map((entry) => Math.round(Number(entry?.cutoffHz) || 0))
+      : [],
+    reverb: {
+      key: String(profile.reverb?.key || ''),
+      decaySeconds: Number(profile.reverb?.decaySeconds) || 0,
+      dampingHz: Number(profile.reverb?.dampingHz) || 0,
+      wetGain: Number(profile.reverb?.wetGain) || 0,
+    },
+  };
+}
+
+function publishSpatialAudio(acoustics = spatialAudioState.acoustics) {
+  spatialAudioState = {
+    ready: Boolean(spatialAudio),
+    contextState: spatialAudio?.context?.state || null,
+    panningModel: 'HRTF',
+    error: null,
+    level: spatialAudioState.level || 0,
+    acoustics: acoustics || null,
+    mix: spatialAudio?.mix || spatialAudioState.mix || null,
+  };
+  send('spatial-audio', {
+    ...spatialAudioState,
+    observedAtMs: Date.now(),
+  });
+}
+
+function ensureReflectionNodes(profile) {
+  if (!spatialAudio || !Array.isArray(profile?.reflections)) return;
+  if (spatialAudio.reflectionNodes.length === profile.reflections.length) return;
+  for (const node of spatialAudio.reflectionNodes) {
+    try {
+      node.panner.disconnect();
+    } catch {}
+  }
+  spatialAudio.reflectionNodes = profile.reflections.map((_entry, index) => {
+    const panner = new PannerNode(spatialAudio.context, {
+      panningModel: 'HRTF',
+      distanceModel: 'inverse',
+      refDistance: 1,
+      rolloffFactor: 0,
+    });
+    const delay = spatialAudio.context.createDelay(0.2);
+    const filter = spatialAudio.context.createBiquadFilter();
+    const gain = spatialAudio.context.createGain();
+    filter.type = 'lowpass';
+    filter.frequency.value = 8000;
+    gain.gain.value = 0;
+    panner.connect(delay).connect(filter).connect(gain).connect(spatialAudio.reflectionSpatialMix);
+    return { index, panner, delay, filter, gain };
+  });
+  for (const node of spatialAudio.reflectionNodes) {
+    const reflection = profile.reflections[node.index] || {};
+    const channel = reflection.channel === 1 ? 1 : 0;
+    try {
+      spatialAudio.splitter.connect(node.panner, channel);
+    } catch {}
+  }
+}
+
+function applyAcousticProfile(profile) {
+  if (!spatialAudio || !profile || profile.version !== ACOUSTIC_PROFILE_VERSION) return false;
+  const now = spatialAudio.context.currentTime;
+  const direct = Array.isArray(profile.direct) ? profile.direct.slice(0, 2) : [];
+  for (const entry of direct) {
+    const channel = entry?.channel === 1 ? 1 : 0;
+    const filter = spatialAudio.directFilters[channel];
+    const panner = spatialAudio.directPanners[channel];
+    if (!filter || !panner) continue;
+    smoothParam(
+      filter.frequency,
+      boundedNumber(entry.cutoffHz, 1200, 20000, 12000),
+      now,
+      0.06,
+    );
+    if (Array.isArray(entry.position) && entry.position.length === 3) {
+      smoothParam(panner.positionX, Number(entry.position[0]), now, 0.04);
+      smoothParam(panner.positionY, Number(entry.position[1]), now, 0.04);
+      smoothParam(panner.positionZ, Number(entry.position[2]), now, 0.04);
+    }
+  }
+  ensureReflectionNodes(profile);
+  for (const node of spatialAudio.reflectionNodes) {
+    const reflection = profile.reflections[node.index] || {};
+    if (Array.isArray(reflection.position) && reflection.position.length === 3) {
+      smoothParam(node.panner.positionX, Number(reflection.position[0]), now, 0.04);
+      smoothParam(node.panner.positionY, Number(reflection.position[1]), now, 0.04);
+      smoothParam(node.panner.positionZ, Number(reflection.position[2]), now, 0.04);
+    }
+    smoothParam(
+      node.delay.delayTime,
+      boundedNumber(reflection.delaySeconds, 0, 0.18, 0.02),
+      now,
+      0.035,
+    );
+    smoothParam(
+      node.filter.frequency,
+      boundedNumber(reflection.cutoffHz, 800, 16000, 7000),
+      now,
+      0.05,
+    );
+    smoothParam(
+      node.gain.gain,
+      boundedNumber(reflection.gain, 0, 0.5, 0.1),
+      now,
+      0.05,
+    );
+  }
+  spatialAudioState = {
+    ...spatialAudioState,
+    acoustics: acousticSummary(profile),
+  };
+  scheduleReverbProfile(profile);
+  return true;
+}
+
+function switchReverbProfile(profile) {
+  if (!spatialAudio || !profile?.reverb) return;
+  const nextSlot = (spatialAudio.currentReverbSlot + 1) % spatialAudio.reverbSlots.length;
+  const active = spatialAudio.reverbSlots[nextSlot];
+  active.convolver.buffer = roomResponse(spatialAudio.context, profile.reverb);
+  const now = spatialAudio.context.currentTime;
+  for (let index = 0; index < spatialAudio.reverbSlots.length; index++) {
+    const slot = spatialAudio.reverbSlots[index];
+    rampParam(
+      slot.gain.gain,
+      index === nextSlot
+        ? boundedNumber(profile.reverb.wetGain, 0, 0.35, 0.16) * REVERB_SPATIAL_MIX
+        : 0,
+      now,
+      ACOUSTIC_CROSSFADE_SECONDS,
+    );
+  }
+  spatialAudio.currentReverbSlot = nextSlot;
+  spatialAudio.currentReverbKey = String(profile.reverb.key || '');
+  spatialAudio.pendingReverbProfile = null;
+  publishSpatialAudio(acousticSummary(profile));
+}
+
+function scheduleReverbProfile(profile) {
+  if (!spatialAudio || !profile?.reverb) return;
+  const key = String(profile.reverb.key || '');
+  if (!key) return;
+  if (key === spatialAudio.currentReverbKey) {
+    clearTimeout(reverbProfileTimer);
+    reverbProfileTimer = 0;
+    spatialAudio.pendingReverbProfile = null;
+    return;
+  }
+  spatialAudio.pendingReverbProfile = profile;
+  if (!spatialAudio.currentReverbKey) {
+    clearTimeout(reverbProfileTimer);
+    reverbProfileTimer = 0;
+    switchReverbProfile(profile);
+    return;
+  }
+  clearTimeout(reverbProfileTimer);
+  reverbProfileTimer = window.setTimeout(() => {
+    reverbProfileTimer = 0;
+    const pending = spatialAudio?.pendingReverbProfile;
+    if (pending) switchReverbProfile(pending);
+  }, 180);
 }
 
 async function ensureSpatialAudio() {
@@ -148,17 +389,29 @@ async function ensureSpatialAudio() {
     contextState: null,
     panningModel: 'HRTF',
     error: null,
+    acoustics: null,
+    mix: null,
   };
   try {
     const context = new AudioContext();
     const source = context.createMediaElementSource(video);
     const splitter = context.createChannelSplitter(2);
     const master = context.createGain();
-    master.gain.value = playbackMuted ? 0 : playbackVolume;
+    master.gain.value = playbackMuted ? 0 : playbackVolume * (config.volumePercent / 100);
+    const directSpatialMix = context.createGain();
+    directSpatialMix.gain.value = DIRECT_SPATIAL_MIX;
+    const reflectionSpatialMix = context.createGain();
+    reflectionSpatialMix.gain.value = REFLECTION_SPATIAL_MIX;
+    source.connect(master);
     source.connect(splitter);
 
+    const directFilters = [];
+    const directPanners = [];
     for (let channel = 0; channel < 2; channel++) {
       const [x, y, z] = SPEAKER_POSITIONS[channel];
+      const filter = context.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 19000;
       const panner = new PannerNode(context, {
         panningModel: 'HRTF',
         distanceModel: 'inverse',
@@ -168,43 +421,56 @@ async function ensureSpatialAudio() {
         positionY: y,
         positionZ: z,
       });
-      splitter.connect(panner, channel);
-      panner.connect(master);
+      splitter.connect(filter, channel);
+      filter.connect(panner);
+      panner.connect(directSpatialMix);
+      directFilters.push(filter);
+      directPanners.push(panner);
     }
+    directSpatialMix.connect(master);
+    reflectionSpatialMix.connect(master);
 
-    const echo = context.createConvolver();
-    echo.buffer = roomResponse(context);
-    const wet = context.createGain();
-    wet.gain.value = 0.16;
+    const reverbSlots = [0, 1].map(() => {
+      const convolver = context.createConvolver();
+      const gain = context.createGain();
+      gain.gain.value = 0;
+      master.connect(convolver).connect(gain).connect(context.destination);
+      return { convolver, gain };
+    });
     const analyser = context.createAnalyser();
     analyser.fftSize = 256;
     master.connect(context.destination);
-    master.connect(echo).connect(wet).connect(context.destination);
     master.connect(analyser);
 
     spatialAudio = {
       video,
       context,
       source,
+      splitter,
       master,
       analyser,
+      directFilters,
+      directPanners,
+      directSpatialMix,
+      reflectionSpatialMix,
+      reflectionNodes: [],
+      reverbSlots,
+      currentReverbSlot: -1,
+      currentReverbKey: '',
+      pendingReverbProfile: null,
+      mix: {
+        dry: 1,
+        directSpatial: DIRECT_SPATIAL_MIX,
+        reflections: REFLECTION_SPATIAL_MIX,
+        reverb: REVERB_SPATIAL_MIX,
+      },
       samples: new Float32Array(analyser.fftSize),
     };
     video.muted = false;
     video.volume = 1;
     updateSpatialListener();
     await context.resume();
-    spatialAudioState = {
-      ready: true,
-      contextState: context.state,
-      panningModel: 'HRTF',
-      error: null,
-      level: 0,
-    };
-    send('spatial-audio', {
-      ...spatialAudioState,
-      observedAtMs: Date.now(),
-    });
+    publishSpatialAudio(spatialAudioState.acoustics);
   } catch (error) {
     disposeSpatialAudio();
     applyPlaybackLevel();
@@ -214,6 +480,8 @@ async function ensureSpatialAudio() {
       panningModel: 'HRTF',
       error: error?.message || String(error),
       level: 0,
+      acoustics: null,
+      mix: null,
     };
     send('spatial-audio', {
       ...spatialAudioState,
@@ -603,6 +871,8 @@ function currentState(extra = {}) {
     readyState: video.readyState,
     muted: playbackMuted || playbackVolume === 0,
     volume: playbackVolume,
+    volumePercent: config.volumePercent,
+    effectiveVolume: playbackMuted ? 0 : playbackVolume * (config.volumePercent / 100),
     quality: resolvedQuality,
     decodedQuality: qualityFromResolution(),
     width: Number(video.videoWidth) || 0,
@@ -824,12 +1094,15 @@ ipcRenderer.on(COMMAND_CHANNEL, (_event, command) => {
       requestQuality: command.requestQuality !== false,
       volume: Number.isFinite(Number(command.volume))
         ? Math.max(0, Math.min(1, Number(command.volume))) : playbackVolume,
+      volumePercent: Number.isFinite(Number(command.volumePercent))
+        ? Math.max(0, Math.min(100, Number(command.volumePercent))) : 100,
       muted: command.muted === undefined
         ? playbackMuted : Boolean(command.muted),
       previewCapture: Boolean(command.previewCapture),
     };
     playbackVolume = config.volume;
     playbackMuted = config.muted || playbackVolume === 0;
+    applyPlaybackLevel();
     pausedByUser = !config.autoplay;
     if (!manualSeeked) startApplied = false;
     advanced = false;
@@ -880,6 +1153,13 @@ ipcRenderer.on(COMMAND_CHANNEL, (_event, command) => {
     emitState(true);
     return;
   }
+  if (command.type === 'volume-percent') {
+    config.volumePercent = Number.isFinite(Number(command.volumePercent))
+      ? Math.max(0, Math.min(100, Number(command.volumePercent))) : 100;
+    applyPlaybackLevel();
+    emitState(true);
+    return;
+  }
   if (command.type === 'listener') {
     if (Array.isArray(command.position) && command.position.length === 3) {
       listenerPose.position = command.position.map(Number);
@@ -889,6 +1169,9 @@ ipcRenderer.on(COMMAND_CHANNEL, (_event, command) => {
     }
     if (Array.isArray(command.up) && command.up.length === 3) {
       listenerPose.up = command.up.map(Number);
+    }
+    if (command.acoustics && typeof command.acoustics === 'object') {
+      listenerPose.acoustics = command.acoustics;
     }
     updateSpatialListener();
     return;

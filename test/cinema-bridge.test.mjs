@@ -16,10 +16,12 @@ import {
   audienceViewerKey,
   pickRandomFreeSeat,
 } from '../js/audience-directory.js';
+import { buildAcousticProfile } from '../js/acoustics.js';
 import {
   curtainHasMasks,
   curtainClipPath,
   cyclicPlaylistTail,
+  effectivePlaybackGain,
   expandSources,
   hasReachedLightsOnTime,
 } from '../js/player.js';
@@ -70,6 +72,105 @@ test('video config expands local collections without changing Bilibili entries',
   assert.equal(sources[1].startSeconds, 120);
   assert.equal(sources[1].endSeconds, 2720);
   assert.deepEqual(sources.slice(1).map((source) => source.sort), [10000, 10001]);
+});
+
+test('video config expands Bilibili Bangumi season and episode URLs', () => {
+  const sources = expandSources({
+    sources: [
+      {
+        title: '空枪',
+        url: 'https://www.bilibili.com/bangumi/play/ss297253',
+        sort: 10,
+      },
+      {
+        title: '指定单集',
+        url: 'https://www.bilibili.com/bangumi/play/ep123456?from=search',
+        sort: 20,
+      },
+    ],
+  });
+
+  assert.equal(sources[0].bvid, '');
+  assert.equal(sources[0].bangumiId, 'ss297253');
+  assert.equal(sources[0].playKey, 'bangumi:ss297253');
+  assert.equal(sources[0].playUrl, 'https://www.bilibili.com/bangumi/play/ss297253');
+  assert.equal(sources[1].bangumiId, 'ep123456');
+  assert.equal(sources[1].playKey, 'bangumi:ep123456');
+});
+
+test('untitled collections use their item titles as the collapsed heading', () => {
+  const sources = expandSources({
+    sources: [
+      {
+        title: '',
+        url: 'https://www.bilibili.com/video/BV1COLLECTION',
+        items: [
+          { page: 2, title: '枪火', sort: 2 },
+          { page: 16, title: '意外', sort: 3 },
+        ],
+      },
+    ],
+  });
+
+  assert.deepEqual(sources.map((source) => source.title), ['枪火', '意外']);
+  assert.deepEqual(sources.map((source) => source.itemTitle), ['枪火', '意外']);
+  assert.deepEqual(sources.map((source) => source.collectionTitle), ['枪火、意外', '枪火、意外']);
+  assert.deepEqual(sources.map((source) => source.collectionId), [
+    'https://www.bilibili.com/video/BV1COLLECTION',
+    'https://www.bilibili.com/video/BV1COLLECTION',
+  ]);
+});
+
+test('untitled collection headings stop at ten characters', () => {
+  const [source] = expandSources({
+    sources: [
+      {
+        url: 'https://www.bilibili.com/video/BV1LONGTITLE',
+        items: [
+          { page: 1, title: '第一集' },
+          { page: 2, title: '第二集' },
+          { page: 3, title: '第三集' },
+          { page: 4, title: '第四集' },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(source.collectionTitle, '第一集、第二集…');
+  assert.equal(Array.from(source.collectionTitle).length, 8);
+});
+
+test('built-in video volume is inherited without changing the cinema volume', () => {
+  const sources = expandSources({
+    volume: 80,
+    sources: [
+      {
+        title: '默认内置音量',
+        url: 'https://www.bilibili.com/video/BV1VOLUME01',
+        sort: 10,
+      },
+      {
+        title: '来源覆盖',
+        url: 'https://www.bilibili.com/video/BV1VOLUME02',
+        volume: 60,
+        sort: 20,
+      },
+      {
+        title: '分集覆盖',
+        url: 'https://www.bilibili.com/video/BV1VOLUME03',
+        items: [
+          { page: 1, title: '继承', sort: 30 },
+          { page: 2, title: '静音', sort: 31, volume: 0 },
+          { page: 3, title: '限制', sort: 32, volume: 140 },
+        ],
+      },
+    ],
+  });
+
+  assert.deepEqual(sources.map((source) => source.volumePercent), [80, 60, 80, 0, 100]);
+  assert.equal(effectivePlaybackGain(1, 80), 0.8);
+  assert.equal(effectivePlaybackGain(0.9, 80), 0.72);
+  assert.equal(effectivePlaybackGain(0.9, 80, true), 0);
 });
 
 test('video config applies inherited curtains and keeps unconfigured videos closed', () => {
@@ -172,6 +273,26 @@ test('upcoming playlist wraps from the final entry to the lowest sort', () => {
   assert.deepEqual(cyclicPlaylistTail(sources, 0), [sources[1], sources[2]]);
   assert.deepEqual(cyclicPlaylistTail(sources, 1), [sources[2], sources[0]]);
   assert.deepEqual(cyclicPlaylistTail(sources, 2), [sources[0], sources[1]]);
+});
+
+test('acoustic profiles make front, rear and side seats sound different', () => {
+  const front = buildAcousticProfile([0, 1.3, 10.4]);
+  const rear = buildAcousticProfile([0, 1.3, 25]);
+  const left = buildAcousticProfile([-7.5, 1.3, 20]);
+  const right = buildAcousticProfile([7.5, 1.3, 20]);
+
+  assert.equal(front.reflections.length, 8);
+  assert.ok(rear.direct[0].cutoffHz < front.direct[0].cutoffHz);
+  assert.ok(rear.direct[0].distance > front.direct[0].distance);
+  assert.ok(rear.reverb.decaySeconds > front.reverb.decaySeconds);
+  assert.ok(rear.reverb.wetGain > front.reverb.wetGain);
+  assert.notEqual(front.reverb.key, rear.reverb.key);
+
+  assert.ok(left.direct[0].distance < left.direct[1].distance);
+  assert.ok(right.direct[1].distance < right.direct[0].distance);
+  assert.ok(left.reverb.balance < 0);
+  assert.ok(right.reverb.balance > 0);
+  assert.notEqual(left.seat.zoneKey, right.seat.zoneKey);
 });
 
 test('audience labels use usernames and stable platform identities', () => {

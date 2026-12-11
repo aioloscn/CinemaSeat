@@ -371,7 +371,6 @@ async function start() {
         preview.hide();
       }
       dom.panel.classList.toggle('is-previewing', !!seat);
-      seats.setHovered(seat && !isTaken(seat) && seat !== rig.seat ? seat.index : null);
     },
     onPick: (seat) => go(seat),
   });
@@ -425,6 +424,7 @@ async function start() {
   };
   window.cinemaCameraDebug = {
     direction: () => camera.getWorldDirection(new THREE.Vector3()).toArray(),
+    position: () => camera.position.toArray(),
     fov: () => camera.fov,
   };
 

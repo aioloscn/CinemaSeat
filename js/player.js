@@ -1,7 +1,12 @@
+import { buildAcousticProfile } from './acoustics.js';
+
 // Config-driven video surface consumed by the cinema HUD.
 const DEFAULT_CONFIG_URL = './videos.json';
 const BVID_RE = /BV[0-9A-Za-z]+/;
+const BANGUMI_ID_RE = /^(?:ss|ep)\d+$/i;
+const BANGUMI_PATH_RE = /^\/bangumi\/play\/((?:ss|ep)\d+)(?:\/|$)/i;
 const LOCAL_QUALITY = 80;
+const COLLECTION_TITLE_MAX_LENGTH = 10;
 const MAX_KEYWORDS = 12;
 const MAX_KEYWORD_LENGTH = 40;
 const QUALITY_LABELS = new Map([
@@ -20,6 +25,13 @@ export function parseMediaTime(value) {
   return parts.reduce((total, part) => total * 60 + part, 0);
 }
 
+export function effectivePlaybackGain(volume, builtInVolumePercent = 100, muted = false) {
+  if (muted) return 0;
+  const uiVolume = Math.max(0, Math.min(1, Number(volume) || 0));
+  const builtIn = Math.max(0, Math.min(100, Number(builtInVolumePercent) || 0));
+  return uiVolume * builtIn / 100;
+}
+
 export function cyclicPlaylistTail(sources, currentIndex) {
   const list = Array.isArray(sources) ? sources : [];
   if (!list.length) return [];
@@ -36,8 +48,39 @@ function bilibiliVideoId(source) {
   return String(source?.url || '').match(BVID_RE)?.[0] || '';
 }
 
+function bilibiliBangumiId(source) {
+  const requested = String(source?.bangumiId || '').trim();
+  if (BANGUMI_ID_RE.test(requested)) return requested.toLowerCase();
+  try {
+    const url = new URL(String(source?.url || ''));
+    if (url.hostname !== 'www.bilibili.com' && url.hostname !== 'bilibili.com') return '';
+    return url.pathname.match(BANGUMI_PATH_RE)?.[1]?.toLowerCase() || '';
+  } catch {
+    return '';
+  }
+}
+
 function localVideoPath(source) {
   return String(source?.path || '').trim();
+}
+
+function compactCollectionTitle(items) {
+  const titles = (Array.isArray(items) ? items : [])
+    .filter((item) => item?.display !== false)
+    .map((item) => String(item?.title || '').trim())
+    .filter(Boolean);
+  if (!titles.length) return '';
+  const full = titles.join('、');
+  if (Array.from(full).length <= COLLECTION_TITLE_MAX_LENGTH) return full;
+  let visible = '';
+  for (const title of titles) {
+    const candidate = visible ? `${visible}、${title}` : title;
+    if (Array.from(candidate).length <= COLLECTION_TITLE_MAX_LENGTH) visible = candidate;
+    else break;
+  }
+  const room = Math.max(0, COLLECTION_TITLE_MAX_LENGTH - 1);
+  const lead = visible || titles[0];
+  return `${Array.from(lead).slice(0, room).join('')}…`;
 }
 
 function configuredKeywords(value) {
@@ -58,6 +101,15 @@ function configuredKeywords(value) {
     if (keywords.length >= MAX_KEYWORDS) break;
   }
   return keywords;
+}
+
+function configuredVolumePercent(value, fallback = 100) {
+  if (value === null || value === undefined || String(value).trim() === '') {
+    return fallback;
+  }
+  const percent = Number(value);
+  if (!Number.isFinite(percent)) return fallback;
+  return Math.round(Math.max(0, Math.min(100, percent)) * 1000) / 1000;
 }
 
 function configuredCurtainPercent(value) {
@@ -236,37 +288,56 @@ export function hasReachedLightsOnTime(source, currentTime) {
 function sameSource(left, right) {
   if (!left || !right || left.platform !== right.platform) return false;
   if (left.platform === 'local') return left.localPath === right.localPath;
-  return left.bvid === right.bvid && left.page === right.page;
+  return Boolean(left.playKey) && left.playKey === right.playKey;
 }
 
 function sourceMatchesPlayback(source, playback) {
   if (!source || !playback || source.platform !== playback.platform) return false;
   if (source.platform === 'local') return source.localPath === playback.localPath;
+  if (source.playKey && source.playKey === playback.playKey) return true;
+  if (source.bangumiId && source.bangumiId === playback.bangumiId) return true;
   return source.bvid === playback.bvid && source.page === Number(playback.page);
 }
 
 export function expandSources(config) {
   const sources = [];
+  const defaultVolumePercent = configuredVolumePercent(
+    config?.volume ?? config?.volumePercent,
+    100,
+  );
   for (const raw of Array.isArray(config?.sources) ? config.sources : []) {
     const platform = String(raw?.platform || 'bilibili').toLowerCase();
     if (!['bilibili', 'local'].includes(platform) || raw?.display === false) continue;
     const collection = Array.isArray(raw.items) && raw.items.length > 0;
     const items = collection ? raw.items : [null];
+    const parentTitle = String(raw.title || '').trim();
+    const collectionTitle = collection
+      ? parentTitle || compactCollectionTitle(items)
+      : '';
     for (const item of items) {
       if (item?.display === false) continue;
       const combined = { ...raw, ...item };
       const bvid = platform === 'bilibili' ? bilibiliVideoId(combined) : '';
+      const bangumiId = platform === 'bilibili' ? bilibiliBangumiId(combined) : '';
       const localPath = platform === 'local' ? localVideoPath(combined) : '';
-      if ((platform === 'bilibili' && !bvid) || (platform === 'local' && !localPath)) continue;
+      if ((platform === 'bilibili' && !bvid && !bangumiId)
+        || (platform === 'local' && !localPath)) continue;
       const page = platform === 'bilibili'
         ? Math.max(1, Number(item?.page) || Number(raw.page) || 1)
         : 1;
+      const playKey = platform === 'bilibili'
+        ? bvid ? `video:${bvid}` : `bangumi:${bangumiId}`
+        : '';
+      const playUrl = platform === 'bilibili'
+        ? bvid
+          ? `https://www.bilibili.com/video/${bvid}/?p=${page}`
+          : `https://www.bilibili.com/bangumi/play/${bangumiId}`
+        : '';
       const startSeconds = parseMediaTime(item?.startSeconds ?? item?.start ?? raw.startSeconds ?? raw.start);
       const endValue = item?.endSeconds ?? item?.end ?? raw.endSeconds ?? raw.end;
       const endSeconds = endValue === null || endValue === undefined || endValue === ''
         ? null : parseMediaTime(endValue);
-      const parentTitle = String(raw.title || '').trim();
-      const sourceLabel = bvid || localPath;
+      const sourceLabel = bvid || bangumiId || localPath;
       const itemTitle = String(item?.title || parentTitle || sourceLabel).trim();
       const title = collection && parentTitle && itemTitle !== parentTitle
         ? `${parentTitle} · ${itemTitle}`
@@ -274,19 +345,26 @@ export function expandSources(config) {
       const collectionId = collection
         ? String(raw.id || raw.url || raw.title || sourceLabel)
         : '';
-      const fallbackId = platform === 'local' ? `local:${localPath}` : bvid;
+      const fallbackId = platform === 'local' ? `local:${localPath}` : playKey;
       sources.push({
         id: String(item?.id || raw.id || fallbackId),
         title,
         itemTitle,
         keywords: configuredKeywords(combined.keywords),
+        volumePercent: configuredVolumePercent(
+          combined.volume ?? combined.volumePercent,
+          defaultVolumePercent,
+        ),
         curtain: configuredCurtain(combined.curtain, combined.topCurtain, combined.bottomCurtain),
         lightsOnSeconds: configuredLightsOnSeconds(combined.lightsOnTime),
         collection,
         collectionId,
-        collectionTitle: collection ? parentTitle || sourceLabel : '',
+        collectionTitle: collectionTitle || (collection ? sourceLabel : ''),
         platform,
         bvid,
+        bangumiId,
+        playKey,
+        playUrl,
         localPath,
         page,
         startSeconds,
@@ -317,6 +395,9 @@ function findDefaultIndex(config, sources) {
   const index = sources.findIndex((source) => (
     source.id === selector
       || source.bvid === selector
+      || source.bangumiId === selector
+      || source.playKey === selector
+      || source.playUrl === selector
       || source.localPath === selector
       || source.title === selector
   ));
@@ -482,6 +563,10 @@ export class BilibiliPlayer {
     if (currentIndex >= 0) {
       this.sourceIndex = currentIndex;
       this.publishState({}, true);
+      this.send({
+        type: 'volume-percent',
+        volumePercent: this.currentSource?.volumePercent,
+      });
       return {
         keptCurrent: true,
         switched: false,
@@ -614,6 +699,8 @@ export class BilibiliPlayer {
           contextState: payload.contextState || null,
           panningModel: payload.panningModel || 'HRTF',
           error: payload.error || null,
+          acoustics: payload.acoustics || this.state.spatialAudio?.acoustics || null,
+          mix: payload.mix || this.state.spatialAudio?.mix || null,
           observedAtMs: payload.observedAtMs || Date.now(),
         },
       }, true);
@@ -723,7 +810,7 @@ export class BilibiliPlayer {
     }, true);
     this.webview.src = local
       ? this.localSurfaceUrl()
-      : `https://www.bilibili.com/video/${source.bvid}/?p=${source.page}`;
+      : source.playUrl;
   }
 
   configureGuest() {
@@ -741,6 +828,7 @@ export class BilibiliPlayer {
       preferredQuality: local ? LOCAL_QUALITY : this.preferredQuality,
       requestQuality: !local && (this.bilibiliLoggedIn || this.preferredQuality <= 32),
       volume: this.volumePreference,
+      volumePercent: source.volumePercent,
       muted: this.mutedPreference,
       previewCapture: this.previewCaptureActive,
     });
@@ -878,7 +966,11 @@ export class BilibiliPlayer {
     }
     this.lastListenerAt = now;
     this.lastListenerPose = pose;
-    return this.send({ type: 'listener', ...pose });
+    return this.send({
+      type: 'listener',
+      ...pose,
+      acoustics: buildAcousticProfile(pose.position),
+    });
   }
 
   setMuted(muted) {
@@ -1016,7 +1108,8 @@ export class BilibiliPlayer {
         );
         const actualQuality = [16, 32, 64, 80].includes(finalQuality)
           ? finalQuality : this.state.quality;
-        if (result?.ok) {
+        const confirmed = Boolean(result?.ok) || actualQuality === target;
+        if (confirmed) {
           this.publishState({
             ...this.state,
             quality: actualQuality,
@@ -1038,7 +1131,7 @@ export class BilibiliPlayer {
           }, true);
         }
         this.refreshQualityOptions();
-        return result;
+        return confirmed ? { ...result, ok: true, quality: actualQuality } : result;
       } catch (error) {
         this.publishState({
           ...this.state,
@@ -1077,6 +1170,9 @@ export class BilibiliPlayer {
       version: 1,
       platform: source.platform,
       bvid: source.bvid || '',
+      bangumiId: source.bangumiId || '',
+      playKey: source.playKey || '',
+      playUrl: source.playUrl || '',
       page: source.page || 1,
       localPath: source.localPath || '',
       sourceIndex: this.sourceIndex,
@@ -1090,6 +1186,7 @@ export class BilibiliPlayer {
         ? Math.floor(Number(this.state.duration)) : null,
       quality: this.qualityTarget(source),
       volume: this.volumePreference,
+      volumePercent: source.volumePercent,
       muted: this.mutedPreference,
       updatedAtMs: Date.now(),
     };
@@ -1102,11 +1199,13 @@ export class BilibiliPlayer {
     const signature = [
       snapshot.platform,
       snapshot.bvid,
+      snapshot.playKey,
       snapshot.page,
       snapshot.localPath,
       snapshot.positionSeconds,
       snapshot.quality,
       snapshot.volume,
+      snapshot.volumePercent,
       snapshot.muted,
     ].join(':');
     const now = Date.now();
@@ -1149,17 +1248,23 @@ export class BilibiliPlayer {
   }
 
   debugState() {
+    const sourceVolumePercent = Number(this.currentSource?.volumePercent) || 0;
+    const effectiveVolume = effectivePlaybackGain(
+      this.volumePreference,
+      sourceVolumePercent,
+      this.mutedPreference,
+    );
     return Object.freeze({
       ...this.state,
       sourceIndex: this.sourceIndex,
       preferredQuality: this.preferredQuality,
       sourceTitle: this.currentSource?.title || '',
       sourcePlatform: this.currentSource?.platform || '',
+      sourceVolumePercent,
+      effectiveVolume,
       sourceUrl: this.currentSource?.platform === 'local'
         ? this.localMediaUrl(this.currentSource)
-        : this.currentSource
-          ? `https://www.bilibili.com/video/${this.currentSource.bvid}/?p=${this.currentSource.page}`
-          : '',
+        : this.currentSource?.playUrl || '',
       domReady: this.domReady,
       guestReady: this.guestReady,
       frameReady: this.frameReady,

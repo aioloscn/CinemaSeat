@@ -44,8 +44,8 @@ Notes for coding agents working on this repo. Read [README.md](README.md) first 
 | `js/player.js` | Config loading, B站 WebView surface and the HUD-facing playback API. |
 | `preload.cjs` | Sandboxed B站 guest preload: hides player UI, controls the real `<video>` and runs the HRTF cinema-audio graph. |
 | `main.mjs` | Electron window, B站 session policy and range-capable local static server. |
-| `electron/cinema-snapshot-server.mjs` | Read-only `127.0.0.1:5195` snapshot API for the AI backend. |
-| `electron/cinema-snapshot-runtime.mjs` | Prefers 5195, falls back to an ephemeral port, writes the shared discovery file, and reports startup status to the UI. |
+| `electron/cinema-snapshot-server.mjs` | `127.0.0.1:5195` snapshot API plus token-gated fixed playback commands for the AI backend. |
+| `electron/cinema-snapshot-runtime.mjs` | Prefers 5195, falls back to an ephemeral port, writes snapshot/control discovery, and reports startup status to the UI. |
 | `electron/cinema-live-client.mjs` | Reconnecting local backend WebSocket plus audience-roster reconciliation. |
 | `css/base.css`       | All styles: frame, seat panel, dock, controls line, small-screen sheet. |
 | `videos.json` | Enabled B站 video catalog and default selection. |

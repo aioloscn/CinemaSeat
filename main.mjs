@@ -76,6 +76,7 @@ let nativeScreenLightingReady = false;
 let lastScreenLightingAt = 0;
 let qualityGeneration = 0;
 let qualityQueue = Promise.resolve();
+const mediaControlToken = randomUUID();
 
 app.setName('Cinema Seat');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -842,6 +843,8 @@ async function startAudienceSnapshotServer() {
     audienceSnapshotRuntime = await startCinemaSeatSnapshotRuntime({
       preferredPort: port,
       sessionId: randomUUID(),
+      controlToken: mediaControlToken,
+      onCommand: executeCinemaMediaCommand,
       discoveryFile: smokeTest
         ? ''
         : process.env.CINEMA_SEAT_DISCOVERY_FILE?.trim() || defaultSnapshotDiscoveryFile(),
@@ -854,6 +857,88 @@ async function startAudienceSnapshotServer() {
       reason: error?.message || String(error),
     };
     console.error('CinemaSeat snapshot runtime startup failed', error);
+  }
+}
+
+async function executeCinemaMediaCommand(input) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return {
+      ok: false,
+      status: 'UNAVAILABLE',
+      error: 'CinemaSeat window is unavailable',
+    };
+  }
+  const action = String(input?.action || '').trim().toUpperCase();
+  const supported = new Set([
+    'PAUSE',
+    'RESUME',
+    'NEXT',
+    'PREVIOUS',
+    'SET_VOLUME',
+    'ADJUST_VOLUME',
+    'PLAY_TITLE',
+  ]);
+  if (!supported.has(action)) {
+    return {
+      ok: false,
+      status: 'REJECTED',
+      error: 'Unsupported media action',
+    };
+  }
+  const options = {
+    volumePercent: Number(input?.volumePercent),
+    deltaPercent: Number(input?.deltaPercent),
+    query: String(input?.query || '').trim().slice(0, 200),
+  };
+  const script = `(async () => {
+    const wait = (milliseconds) => new Promise((resolveWait) => setTimeout(resolveWait, milliseconds));
+    const player = window.cinemaPlayer;
+    if (!player || typeof player.mediaControl !== 'function') {
+      return { status: 'UNAVAILABLE', message: '播放器尚未就绪' };
+    }
+    const result = player.mediaControl(${JSON.stringify(action)}, ${JSON.stringify(options)});
+    if (['PAUSE', 'RESUME'].includes(${JSON.stringify(action)})) {
+      const expectedPaused = ${JSON.stringify(action === 'PAUSE')};
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const current = player.controlSnapshot?.() || {};
+        if (current.attached === true && Boolean(current.paused) === expectedPaused) break;
+        await wait(125);
+      }
+    }
+    const playback = player.controlSnapshot?.() || null;
+    const confirmed = ${JSON.stringify(action === 'PAUSE')}
+      ? playback?.attached === true && playback?.paused === true
+      : ${JSON.stringify(action === 'RESUME')}
+        ? playback?.attached === true && playback?.paused === false
+        : result.status === 'APPLIED';
+    return {
+      ...result,
+      status: result.status === 'APPLIED' && !confirmed ? 'ACCEPTED' : result.status,
+      confirmed,
+      playback,
+    };
+  })()`;
+  try {
+    const result = await mainWindow.webContents.executeJavaScript(script);
+    return {
+      ok: result?.status === 'APPLIED',
+      status: String(result?.status || 'FAILED').slice(0, 40),
+      action,
+      message: String(result?.message || '').slice(0, 300),
+      confirmed: result?.confirmed === true,
+      playback: result?.playback || null,
+      candidates: Array.isArray(result?.candidates)
+        ? result.candidates.slice(0, 5) : [],
+      requestId: String(input?.requestId || '').trim().slice(0, 160),
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      status: 'FAILED',
+      action,
+      error: String(error?.message || error).slice(0, 300),
+      requestId: String(input?.requestId || '').trim().slice(0, 160),
+    };
   }
 }
 
@@ -2017,11 +2102,78 @@ async function runSmokeTest(window) {
       await window.webContents.executeJavaScript(
         'window.cinemaAudienceDebug.npcState().enabled && window.cinemaAudienceDebug.toggleNpcs()',
       );
+      const mediaControlBefore = await window.webContents.executeJavaScript(
+        'window.cinemaPlayer.controlSnapshot()',
+      );
+      const mediaControlDelta = mediaControlBefore.volumePercent >= 5 ? -5 : 5;
+      const mediaControlResponse = await fetch(audienceSnapshotStatus.controlUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Anchor-Control-Token': mediaControlToken,
+        },
+        body: JSON.stringify({
+          requestId: 'cinema-smoke-control',
+          action: 'ADJUST_VOLUME',
+          deltaPercent: mediaControlDelta,
+        }),
+      });
+      const mediaControlResult = await mediaControlResponse.json();
+      const pauseControlResponse = await fetch(audienceSnapshotStatus.controlUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Anchor-Control-Token': mediaControlToken,
+        },
+        body: JSON.stringify({
+          requestId: 'cinema-smoke-pause',
+          action: 'PAUSE',
+        }),
+      });
+      const pauseControlResult = await pauseControlResponse.json();
+      const resumeControlResponse = await fetch(audienceSnapshotStatus.controlUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Anchor-Control-Token': mediaControlToken,
+        },
+        body: JSON.stringify({
+          requestId: 'cinema-smoke-resume',
+          action: 'RESUME',
+        }),
+      });
+      const resumeControlResult = await resumeControlResponse.json();
+      await fetch(audienceSnapshotStatus.controlUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Anchor-Control-Token': mediaControlToken,
+        },
+        body: JSON.stringify({
+          requestId: 'cinema-smoke-restore',
+          action: 'SET_VOLUME',
+          volumePercent: mediaControlBefore.volumePercent,
+        }),
+      });
+      const mediaControlSmoke = {
+        responseOk: mediaControlResponse.ok,
+        status: mediaControlResult.status,
+        pauseStatus: pauseControlResult.status,
+        resumeStatus: resumeControlResult.status,
+        before: mediaControlBefore.volumePercent,
+        after: mediaControlResult.playback?.volumePercent,
+      };
       const controls = { paused, muted, seekedTo };
       const curtainStartsUnconfigured = !curtainClosed.classOff
         && curtainClosed.dataOff === false
         && curtainClosed.clip.includes('polygon(');
       const ok = audioProbe?.ready
+        && mediaControlSmoke.responseOk
+        && mediaControlSmoke.status === 'APPLIED'
+        && mediaControlSmoke.pauseStatus === 'APPLIED'
+        && mediaControlSmoke.resumeStatus === 'APPLIED'
+        && Math.abs(mediaControlSmoke.after
+          - Math.max(0, Math.min(100, mediaControlSmoke.before + mediaControlDelta))) < 0.01
         && audioProbe?.acoustics?.profileVersion === 1
         && audioProbe.acoustics.reflections >= 8
         && audioProbe.acoustics.reverb?.wetGain > 0
@@ -2262,6 +2414,7 @@ async function runSmokeTest(window) {
         shellToggleState,
         spaceKeyState,
         keyboardState,
+        mediaControlSmoke,
       }));
       if (ok) {
         window.close();

@@ -404,6 +404,54 @@ function findDefaultIndex(config, sources) {
   return index >= 0 ? index : 0;
 }
 
+function normalizedMediaQuery(value) {
+  return String(value || '')
+    .normalize('NFKC')
+    .toLocaleLowerCase('zh-CN')
+    .replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+function sourceMatchScore(source, query) {
+  const normalizedQuery = normalizedMediaQuery(query);
+  if (!normalizedQuery) return 0;
+  const title = normalizedMediaQuery(source?.title);
+  const itemTitle = normalizedMediaQuery(source?.itemTitle);
+  const keywords = (Array.isArray(source?.keywords) ? source.keywords : [])
+    .map(normalizedMediaQuery)
+    .filter(Boolean);
+  if (title === normalizedQuery || itemTitle === normalizedQuery) return 100;
+  if (keywords.includes(normalizedQuery)) return 85;
+  if (title.startsWith(normalizedQuery) || itemTitle.startsWith(normalizedQuery)) return 80;
+  if (title.includes(normalizedQuery) || itemTitle.includes(normalizedQuery)) return 70;
+  if (normalizedQuery.includes(title) && title) return 65;
+  if (keywords.some((keyword) => keyword.includes(normalizedQuery)
+    || normalizedQuery.includes(keyword))) return 55;
+  return 0;
+}
+
+export function resolveSourceQuery(sources, query) {
+  const list = Array.isArray(sources) ? sources : [];
+  const scored = list
+    .map((source, index) => ({
+      index,
+      title: String(source?.title || '').trim(),
+      platform: String(source?.platform || '').trim(),
+      score: sourceMatchScore(source, query),
+    }))
+    .filter((entry) => entry.score > 0);
+  if (!scored.length) return { status: 'NOT_FOUND', index: -1, candidates: [] };
+  const bestScore = Math.max(...scored.map((entry) => entry.score));
+  const best = scored.filter((entry) => entry.score === bestScore);
+  const candidates = best.slice(0, 5).map(({ index, title, platform }) => ({
+    index,
+    title,
+    platform,
+  }));
+  return best.length === 1
+    ? { status: 'UNIQUE', index: best[0].index, candidates }
+    : { status: 'AMBIGUOUS', index: -1, candidates };
+}
+
 export class BilibiliPlayer {
   constructor({
     mount,
@@ -985,6 +1033,90 @@ export class BilibiliPlayer {
     this.mutedPreference = normalized === 0;
     this.publishState({ volume: normalized, muted: this.mutedPreference });
     this.send({ type: 'volume', volume: normalized });
+  }
+
+  controlSnapshot() {
+    return {
+      attached: Boolean(this.state.attached),
+      title: this.currentSource?.title || '',
+      playing: this.playing,
+      paused: Boolean(this.state.paused),
+      sourceIndex: this.sourceIndex,
+      volumePercent: Math.round(
+        Math.max(0, Math.min(1, Number(this.state.volume) || 0)) * 100,
+      ),
+    };
+  }
+
+  mediaControl(action, options = {}) {
+    const normalizedAction = String(action || '').trim().toUpperCase();
+    if (normalizedAction === 'PAUSE') {
+      this.pause();
+      return { status: 'APPLIED', action: normalizedAction, ...this.controlSnapshot() };
+    }
+    if (normalizedAction === 'RESUME') {
+      this.play();
+      return { status: 'APPLIED', action: normalizedAction, ...this.controlSnapshot() };
+    }
+    if (normalizedAction === 'SET_VOLUME') {
+      const percent = Math.max(0, Math.min(100, Number(options.volumePercent) || 0));
+      this.setVolume(percent / 100);
+      return { status: 'APPLIED', action: normalizedAction, ...this.controlSnapshot() };
+    }
+    if (normalizedAction === 'ADJUST_VOLUME') {
+      const current = Math.round(
+        Math.max(0, Math.min(1, Number(this.state.volume) || 0)) * 100,
+      );
+      const delta = Math.max(-100, Math.min(100, Number(options.deltaPercent) || 0));
+      const percent = Math.max(0, Math.min(100, current + delta));
+      this.setVolume(percent / 100);
+      return { status: 'APPLIED', action: normalizedAction, ...this.controlSnapshot() };
+    }
+    if (normalizedAction === 'NEXT' || normalizedAction === 'PREVIOUS') {
+      if (this.sources.length <= 1) {
+        return {
+          status: 'UNAVAILABLE',
+          action: normalizedAction,
+          message: '当前没有上一集或下一集',
+          ...this.controlSnapshot(),
+        };
+      }
+      const changed = normalizedAction === 'NEXT' ? this.next() : this.previous();
+      return {
+        status: changed ? 'ACCEPTED' : 'UNAVAILABLE',
+        action: normalizedAction,
+        message: changed ? '切换已发出，等待播放器确认' : '播放列表没有完成切换',
+        ...this.controlSnapshot(),
+      };
+    }
+    if (normalizedAction === 'PLAY_TITLE') {
+      const query = String(options.query || '').trim();
+      const resolved = resolveSourceQuery(this.sources, query);
+      if (resolved.status !== 'UNIQUE') {
+        return {
+          status: resolved.status,
+          action: normalizedAction,
+          message: resolved.status === 'AMBIGUOUS'
+            ? '片名匹配到多个条目' : '播放目录中没有匹配的片名',
+          candidates: resolved.candidates,
+          ...this.controlSnapshot(),
+        };
+      }
+      const selected = this.select(resolved.index);
+      if (!selected && resolved.index === this.sourceIndex) this.play();
+      return {
+        status: 'ACCEPTED',
+        action: normalizedAction,
+        message: '播放请求已发出，等待播放器确认',
+        ...this.controlSnapshot(),
+      };
+    }
+    return {
+      status: 'REJECTED',
+      action: normalizedAction,
+      message: '不支持的播放器动作',
+      ...this.controlSnapshot(),
+    };
   }
 
   async setQuality(qn) {

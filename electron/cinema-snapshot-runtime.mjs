@@ -30,6 +30,8 @@ async function probeExistingServer(port, { fetchImpl, timeoutMs }) {
 export async function startCinemaSeatSnapshotRuntime({
   preferredPort = 5195,
   sessionId,
+  controlToken = '',
+  onCommand = null,
   discoveryFile = defaultSnapshotDiscoveryFile(),
   fetchImpl = globalThis.fetch,
   now = () => Date.now(),
@@ -43,6 +45,7 @@ export async function startCinemaSeatSnapshotRuntime({
     preferredPort: requestedPort ?? 5195,
     port: null,
     snapshotUrl: '',
+    controlUrl: '',
     discoveryFile: discoveryFile || '',
     fallback: false,
     reason: '',
@@ -53,6 +56,8 @@ export async function startCinemaSeatSnapshotRuntime({
   let server = new CinemaSeatSnapshotServer({
     port: status.preferredPort,
     sessionId,
+    controlToken,
+    onCommand,
   });
   try {
     await server.start();
@@ -61,7 +66,12 @@ export async function startCinemaSeatSnapshotRuntime({
       fetchImpl,
       timeoutMs: 700,
     });
-    server = new CinemaSeatSnapshotServer({ port: 0, sessionId });
+    server = new CinemaSeatSnapshotServer({
+      port: 0,
+      sessionId,
+      controlToken,
+      onCommand,
+    });
     try {
       await server.start();
     } catch (fallbackFailure) {
@@ -85,6 +95,7 @@ export async function startCinemaSeatSnapshotRuntime({
   status.state = status.fallback ? 'fallback' : 'ready';
   status.port = server.port;
   status.snapshotUrl = `${server.url}/api/cinema/snapshot`;
+  status.controlUrl = `${server.url}/api/cinema/control`;
   const discovered = {
     schemaVersion: 1,
     sourceId: 'cinema-seat',
@@ -92,6 +103,8 @@ export async function startCinemaSeatSnapshotRuntime({
     pid: process.pid,
     snapshotUrl: status.snapshotUrl,
     healthUrl: `${server.url}/api/cinema/health`,
+    controlUrl: status.controlUrl,
+    controlToken: String(controlToken || ''),
     preferredPort: status.preferredPort,
     port: status.port,
     fallback: status.fallback,

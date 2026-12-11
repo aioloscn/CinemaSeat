@@ -128,6 +128,13 @@ Start the AI backend first for live seats, then run CinemaSeat. If the backend i
 the real audience remains empty while CinemaSeat reconnects in the
 background. The bridge can be overridden with `CINEMA_SEAT_BACKEND_WS_URL`.
 
+CinemaSeat also writes its token-gated local control URL into the same discovery file:
+`controlUrl` and `controlToken`. The AI backend may send only `PAUSE`, `RESUME`, `NEXT`,
+`PREVIOUS`, `SET_VOLUME`, `ADJUST_VOLUME` and `PLAY_TITLE` to that URL. Relative volume is
+applied to the persisted user volume, not the catalog's built-in attenuation. Title playback
+resolves against the active `videos.json`; ambiguous titles return candidates without changing
+the current video.
+
 Bilibili audio is routed through the guest preload into the same cinema-style graph as the
 local demo. The original stereo remains a full-level dry path; a lower-level spatial send adds
 two HRTF screen positions, geometry-based early reflections, distance-dependent air absorption,

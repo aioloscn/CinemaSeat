@@ -24,6 +24,7 @@ import {
   effectivePlaybackGain,
   expandSources,
   hasReachedLightsOnTime,
+  resolveSourceQuery,
 } from '../js/player.js';
 
 test('video config expands local collections without changing Bilibili entries', () => {
@@ -275,6 +276,25 @@ test('upcoming playlist wraps from the final entry to the lowest sort', () => {
   assert.deepEqual(cyclicPlaylistTail(sources, 2), [sources[0], sources[1]]);
 });
 
+test('source title lookup requires one unambiguous catalog match', () => {
+  const sources = [
+    { title: '树大招风', itemTitle: '', keywords: ['港片'], platform: 'bilibili' },
+    { title: '树大招风 · 修复版', itemTitle: '修复版', keywords: [], platform: 'bilibili' },
+    { title: '跟踪', itemTitle: '', keywords: ['杜琪峰'], platform: 'local' },
+  ];
+
+  assert.deepEqual(resolveSourceQuery(sources, '树大招风').candidates.map((item) => item.title),
+    ['树大招风']);
+  assert.equal(resolveSourceQuery(sources, '跟踪').index, 2);
+  assert.equal(resolveSourceQuery(sources, '杜琪峰').index, 2);
+  assert.equal(resolveSourceQuery(sources, '修复版').index, 1);
+  assert.equal(resolveSourceQuery(sources, '不存在的电影').status, 'NOT_FOUND');
+  assert.equal(resolveSourceQuery([
+    ...sources,
+    { title: '跟踪', itemTitle: '', keywords: [], platform: 'bilibili' },
+  ], '跟踪').status, 'AMBIGUOUS');
+});
+
 test('acoustic profiles make front, rear and side seats sound different', () => {
   const front = buildAcousticProfile([0, 1.3, 10.4]);
   const rear = buildAcousticProfile([0, 1.3, 25]);
@@ -392,6 +412,50 @@ test('snapshot server publishes fresh playback and normalized audience facts', a
   }
 });
 
+test('snapshot server exposes token-gated fixed player commands', async () => {
+  const commands = [];
+  const server = new CinemaSeatSnapshotServer({
+    port: 0,
+    sessionId: 'cinema-control',
+    controlToken: 'cinema-token',
+    onCommand: async (command) => {
+      commands.push(command);
+      return {
+        ok: command.action === 'PAUSE',
+        status: command.action === 'PAUSE' ? 'APPLIED' : 'REJECTED',
+        action: command.action,
+      };
+    },
+  });
+  await server.start();
+  try {
+    const unauthorized = await fetch(`${server.url}/api/cinema/control`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'PAUSE' }),
+    });
+    assert.equal(unauthorized.status, 401);
+
+    const response = await fetch(`${server.url}/api/cinema/control`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Anchor-Control-Token': 'cinema-token',
+      },
+      body: JSON.stringify({ action: 'PAUSE', requestId: 'speech-1' }),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {
+      ok: true,
+      status: 'APPLIED',
+      action: 'PAUSE',
+    });
+    assert.deepEqual(commands, [{ action: 'PAUSE', requestId: 'speech-1' }]);
+  } finally {
+    await server.close();
+  }
+});
+
 test('snapshot runtime falls back, announces the port, and removes its discovery file', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cinema-seat-runtime-'));
   const discoveryFile = join(root, 'cinema-seat', 'snapshot.json');
@@ -406,6 +470,8 @@ test('snapshot runtime falls back, announces the port, and removes its discovery
     runtime = await startCinemaSeatSnapshotRuntime({
       preferredPort: blockedPort,
       sessionId: 'cinema-fallback',
+      controlToken: 'runtime-token',
+      onCommand: async () => ({ ok: true, status: 'APPLIED' }),
       discoveryFile,
       log: { info() {}, warn() {}, error() {} },
     });
@@ -417,6 +483,8 @@ test('snapshot runtime falls back, announces the port, and removes its discovery
     const discovered = JSON.parse(await readFile(discoveryFile, 'utf8'));
     assert.equal(discovered.sessionId, 'cinema-fallback');
     assert.equal(discovered.snapshotUrl, runtime.status.snapshotUrl);
+    assert.equal(discovered.controlUrl, runtime.status.controlUrl);
+    assert.equal(discovered.controlToken, 'runtime-token');
     const snapshot = await fetch(runtime.status.snapshotUrl).then((response) => response.json());
     assert.equal(snapshot.sourceId, 'cinema-seat');
     assert.equal(snapshot.sessionId, 'cinema-fallback');

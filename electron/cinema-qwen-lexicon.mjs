@@ -14,7 +14,8 @@ const FIRST_BATCH_SECONDS = 120;
 const LATER_BATCH_SECONDS = 180;
 const MIN_BATCH_WORDS = 60;
 const MAX_TRANSCRIPT_SECONDS = 600;
-const LEVELS = new Set(['CET-4', 'CET-6', 'IELTS', 'MOVIE']);
+const LEVELS = new Set(['CET-4', 'CET-6', 'IELTS', 'TOEFL']);
+const LEVEL_ORDER = ['CET-4', 'CET-6', 'IELTS', 'TOEFL'];
 const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SENTENCE_SPECIFIC_WORDS = new Set([
   'all', 'any', 'each', 'every', 'her', 'him', 'his', 'it', 'my', 'our',
@@ -34,12 +35,22 @@ const VOCABULARY_SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['term', 'kind', 'definition_zh', 'level', 'importance'],
+        required: ['term', 'kind', 'definition_zh', 'phonetic', 'levels', 'importance'],
         properties: {
           term: { type: 'string' },
           kind: { type: 'string', enum: ['word', 'phrase'] },
           definition_zh: { type: 'string' },
-          level: { type: 'string', enum: ['CET-4', 'CET-6', 'IELTS', 'MOVIE'] },
+          phonetic: { type: 'string', minLength: 2, maxLength: 120 },
+          levels: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 4,
+            uniqueItems: true,
+            items: {
+              type: 'string',
+              enum: ['CET-4', 'CET-6', 'IELTS', 'TOEFL'],
+            },
+          },
           importance: { type: 'number', minimum: 0, maximum: 1 },
         },
       },
@@ -121,10 +132,16 @@ export function validatedQwenItems(result, segments, existingKeys = []) {
   for (const item of Array.isArray(result?.items) ? result.items : []) {
     const term = String(item?.term || '').replace(/\s+/g, ' ').trim();
     const key = normalizedKey(term);
-    const level = LEVELS.has(item?.level) ? item.level : 'MOVIE';
+    const levels = [...new Set(
+      (Array.isArray(item?.levels) ? item.levels : [item?.level])
+        .filter((level) => LEVELS.has(level)),
+    )];
+    const phonetic = String(item?.phonetic || '').replace(/^\/|\/$/g, '').trim();
     const definition = String(item?.definition_zh || '').replace(/\s+/g, ' ').trim();
     const kind = item?.kind === 'phrase' ? 'phrase' : 'word';
-    if (!key || key.length > 100 || definition.length < 2 || existing.has(key) || seen.has(key)) {
+    if (!key || key.length > 100 || definition.length < 2
+      || phonetic.length < 2 || !levels.length
+      || existing.has(key) || seen.has(key)) {
       continue;
     }
     if (/\.{2,}|…/.test(term)) continue;
@@ -141,7 +158,8 @@ export function validatedQwenItems(result, segments, existingKeys = []) {
       key,
       kind,
       definition_zh: definition.slice(0, 120),
-      level,
+      phonetic: phonetic.slice(0, 120),
+      levels,
       importance: Math.max(0, Math.min(1, Number(item?.importance) || 0)),
     });
   }
@@ -151,17 +169,21 @@ export function validatedQwenItems(result, segments, existingKeys = []) {
 }
 
 export function qwenVocabularyEntry(item) {
-  const tag = {
-    'CET-4': 'cet4',
-    'CET-6': 'cet6',
-    IELTS: 'ielts',
-    MOVIE: 'movie',
-  }[item.level] || 'movie';
+  const suppliedLevels = Array.isArray(item.levels) ? item.levels : [item.level];
+  const levels = LEVEL_ORDER.filter((level) => suppliedLevels.includes(level));
+  const tags = levels
+    .map((level) => ({
+      'CET-4': 'cet4',
+      'CET-6': 'cet6',
+      IELTS: 'ielts',
+      TOEFL: 'toefl',
+    })[level])
+    .filter(Boolean);
   return {
     word: item.term,
-    phonetic: '',
+    phonetic: item.phonetic || '',
     translation: item.definition_zh,
-    tags: [tag],
+    tags: [...new Set(tags)],
     frequency: 0,
     forms: [],
   };
@@ -372,7 +394,7 @@ export class CinemaQwenLexicon {
           text: item.evidence || item.term,
         }]);
         const normalized = valid[0];
-        if (normalized) this.movieEntries.set(normalized.key, item);
+        if (normalized) this.movieEntries.set(normalized.key, normalized);
       }
       if (this.movieEntries.size) {
         this.onEntries?.({
@@ -519,7 +541,7 @@ export class CinemaQwenLexicon {
             messages: [
               {
                 role: 'system',
-                content: 'You build a movie-specific English vocabulary for Chinese CET and IELTS learners. Choose 4 to 8 items. If the transcript contains a clear reusable idiom, phrasal verb or common fixed collocation, include up to 3 phrases; otherwise prefer useful advanced single words. A phrase must be learnable outside this sentence. Never choose arbitrary noun+adjective or verb+object fragments, sentence-specific phrases containing pronouns or quantifiers, names, common function words or ASR nonsense. Every term must be a contiguous verbatim sequence in the transcript, with no ellipsis. Preserve the exact transcript inflection. Level is an estimate; use MOVIE when uncertain. Return only the required JSON.',
+                content: 'You build a movie-specific English vocabulary for Chinese CET-4, CET-6, IELTS and TOEFL learners. Choose 4 to 8 items. If the transcript contains a clear reusable idiom, phrasal verb or common fixed collocation, include up to 3 phrases; otherwise prefer useful advanced single words. A phrase must be learnable outside this sentence. Never choose arbitrary noun+adjective or verb+object fragments, sentence-specific phrases containing pronouns or quantifiers, names, common function words or ASR nonsense. Every term must be a contiguous verbatim sequence in the transcript, with no ellipsis. Preserve the exact transcript inflection. For every item provide IPA without slashes, and classify it into at least one of CET-4, CET-6, IELTS or TOEFL. The labels are difficulty estimates; choose every applicable exam standard and never return MOVIE. Return only the required JSON.',
               },
               {
                 role: 'user',

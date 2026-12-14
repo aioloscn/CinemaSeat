@@ -1,9 +1,9 @@
-const TAG_ORDER = ['ielts', 'cet6', 'cet4', 'movie'];
+const TAG_ORDER = ['cet4', 'cet6', 'ielts', 'toefl'];
 const TAG_LABELS = {
   ielts: 'IELTS',
+  toefl: 'TOEFL',
   cet6: 'CET-6',
   cet4: 'CET-4',
-  movie: 'MOVIE',
 };
 const COMMON_WORD_FREQUENCY = 2200;
 const MAX_PHRASE_WORDS = 5;
@@ -98,9 +98,9 @@ function rankMatch(entry, tokenCount) {
   const frequency = Number(entry.frequency);
   const levelScore = tags.reduce((score, tag) => score + {
     ielts: 26,
+    toefl: 22,
     cet6: 18,
     cet4: 8,
-    movie: 6,
   }[tag], 0);
   const rarityScore = Number.isFinite(frequency) && frequency > 0
     ? Math.min(24, Math.log10(frequency + 1) * 5)
@@ -155,12 +155,22 @@ export class ExamVocabulary {
     return this.entriesByKey.size;
   }
 
+  preferredEntry(key) {
+    const direct = this.entriesByKey.get(key);
+    const form = this.formsByKey.get(key);
+    if (!direct) return form || null;
+    if (!form) return direct;
+    const directFrequency = Number(direct.frequency) || Number.POSITIVE_INFINITY;
+    const formFrequency = Number(form.frequency) || Number.POSITIVE_INFINITY;
+    return directFrequency <= formFrequency ? direct : form;
+  }
+
   lookup(key) {
-    let entry = this.entriesByKey.get(key) || this.formsByKey.get(key);
+    let entry = this.preferredEntry(key);
     if (entry) return entry;
     const lemma = fallbackLemma(key);
     if (lemma === key) return null;
-    entry = this.entriesByKey.get(lemma) || this.formsByKey.get(lemma);
+    entry = this.preferredEntry(lemma);
     return entry || null;
   }
 

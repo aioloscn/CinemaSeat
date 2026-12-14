@@ -167,7 +167,7 @@ that supports range requests, for example `npx serve .`.
 ## Local English vocabulary
 
 When the local Whisper model and runtime are present, CinemaSeat transcribes English film
-dialogue after `Ctrl+Shift+L` is pressed. Matching CET-4, CET-6 and IELTS words or phrases
+dialogue after `Ctrl+Shift+L` is pressed. Matching CET-4, CET-6, IELTS and TOEFL words or phrases
 appear above the player in five fixed slots. Each card stays in its slot for eleven seconds.
 New cards use the next free slot, existing cards do not move, and cues are skipped while all
 five slots are occupied. Empty slots are invisible.
@@ -198,10 +198,12 @@ running. No model inference or vocabulary lookup uses the network.
 
 When Qwen3.5-4B and `llama-server.exe` are available, the first roughly two minutes of
 accepted dialogue are also sent as one batch to Qwen. It selects movie-specific words and
-phrases, estimates their learning level, and supplies concise Chinese definitions. Every
+phrases, estimates their exam categories, supplies IPA and concise Chinese definitions. Every
 term is checked against the original transcript before use; terms containing ellipses,
 missing from the dialogue or failing the JSON schema are discarded. Later batches run about
-every three minutes. Existing ECDICT exam tags take precedence over Qwen's estimates.
+every three minutes. Existing ECDICT exam tags and phonetics take precedence over Qwen's
+estimates. Qwen output is always classified as CET-4, CET-6, IELTS or TOEFL; MOVIE is not a
+display category.
 
 Generated movie vocabularies are stored under `.local\learning\movies\`, keyed by title,
 keywords and episode identity. Cross-film entries are recorded in

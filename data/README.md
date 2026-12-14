@@ -2,7 +2,7 @@
 
 `exam-vocabulary.json` is generated from
 [ECDICT](https://github.com/skywind3000/ECDICT), keeping entries tagged `cet4`,
-`cet6` or `ielts`. The compact file also keeps word forms from ECDICT's
+`cet6`, `ielts` or `toefl`. The compact file also keeps word forms from ECDICT's
 `exchange` column so inflected dialogue can be mapped back to its dictionary
 headword.
 

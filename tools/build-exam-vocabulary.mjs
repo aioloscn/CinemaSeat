@@ -2,8 +2,8 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const EXAM_TAGS = new Set(['cet4', 'cet6', 'ielts']);
-const TAG_ORDER = ['ielts', 'cet6', 'cet4'];
+const EXAM_TAGS = new Set(['cet4', 'cet6', 'ielts', 'toefl']);
+const TAG_ORDER = ['cet4', 'cet6', 'ielts', 'toefl'];
 
 function parseCsv(text) {
   const rows = [];

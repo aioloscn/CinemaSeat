@@ -127,6 +127,10 @@ test('exam vocabulary matches inflected phrases and maps words to lemmas', async
   assert.equal(matches[0].seen, 'taking into account');
   assert.ok(matches.every((entry) => entry.word !== 'I'));
   assert.ok(matches.every((entry) => entry.word !== 'consequence'));
+  assert.deepEqual(
+    vocabulary.lookup('reluctant')?.labels,
+    ['CET-4', 'CET-6', 'IELTS', 'TOEFL'],
+  );
 });
 
 test('Qwen vocabulary output must occur verbatim and can enter the movie vocabulary', () => {
@@ -141,28 +145,32 @@ test('Qwen vocabulary output must occur verbatim and can enter the movie vocabul
         term: 'come to terms with',
         kind: 'phrase',
         definition_zh: '接受；与……和解',
-        level: 'IELTS',
+        phonetic: 'kʌm tə tɜːmz wɪð',
+        levels: ['IELTS', 'TOEFL'],
         importance: 3,
       },
       {
         term: 'take ... at face value',
         kind: 'phrase',
         definition_zh: '不加怀疑地接受',
-        level: 'IELTS',
+        phonetic: 'teɪk æt feɪs ˈvæljuː',
+        levels: ['IELTS'],
         importance: 0.9,
       },
       {
         term: 'disclose',
         kind: 'word',
         definition_zh: '揭露；披露',
-        level: 'CET-6',
+        phonetic: 'dɪsˈkləʊz',
+        levels: ['CET-6', 'TOEFL'],
         importance: 0.8,
       },
       {
         term: 'withholding it',
         kind: 'phrase',
         definition_zh: '隐瞒它',
-        level: 'CET-6',
+        phonetic: 'wɪðˈhəʊldɪŋ ɪt',
+        levels: ['CET-6'],
         importance: 0.9,
       },
     ],
@@ -181,6 +189,8 @@ test('Qwen vocabulary output must occur verbatim and can enter the movie vocabul
   ], { transcript: segments[0].text });
   assert.equal(matches[0].word, 'come to terms with');
   assert.equal(matches[0].labels[0], 'IELTS');
+  assert.equal(matches[0].phonetic, 'kʌm tə tɜːmz wɪð');
+  assert.deepEqual(matches[0].labels, ['IELTS', 'TOEFL']);
 });
 
 test('Qwen movie cache keys separate titles and episode metadata', () => {

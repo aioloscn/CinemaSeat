@@ -356,11 +356,13 @@ export class CinemaLearningService {
         ?.join(' ') || '';
       if (!key) continue;
       const dictionaryEntry = this.vocabulary?.lookup(key);
+      const tags = dictionaryEntry?.tags?.length ? dictionaryEntry.tags : entry.tags;
+      if (!Array.isArray(tags) || !tags.length) continue;
       this.dynamicEntries.set(key, {
         ...entry,
         word: dictionaryEntry?.word || entry.word,
         phonetic: entry.phonetic || dictionaryEntry?.phonetic || '',
-        tags: dictionaryEntry?.tags?.length ? dictionaryEntry.tags : entry.tags,
+        tags,
         forms: dictionaryEntry?.forms?.length ? dictionaryEntry.forms : entry.forms,
       });
     }
@@ -370,18 +372,26 @@ export class CinemaLearningService {
       cet4: 'CET-4',
       cet6: 'CET-6',
       ielts: 'IELTS',
-      movie: 'MOVIE',
+      toefl: 'TOEFL',
     };
-    const words = entries.slice(0, 3).map((entry) => ({
-      word: entry.word,
-      seen: entry.word,
-      phonetic: entry.phonetic || '',
-      translation: entry.translation,
-      tags: entry.tags,
-      labels: entry.tags.map((tag) => labels[tag] || tag.toUpperCase()),
-      phrase: String(entry.word || '').includes(' '),
-      context: '',
-    }));
+    const words = entries.slice(0, 3).map((entry) => {
+      const key = String(entry?.word || '')
+        .toLowerCase()
+        .replace(/[’']/g, "'")
+        .match(/[a-z]+(?:'[a-z]+)?/g)
+        ?.join(' ') || '';
+      const enriched = this.dynamicEntries.get(key) || entry;
+      return {
+        word: enriched.word,
+        seen: enriched.word,
+        phonetic: enriched.phonetic || '',
+        translation: enriched.translation,
+        tags: enriched.tags,
+        labels: enriched.tags.map((tag) => labels[tag] || tag.toUpperCase()),
+        phrase: String(enriched.word || '').includes(' '),
+        context: '',
+      };
+    }).filter((entry) => entry.tags?.length);
     if (!words.length) return;
     this.cueCount += 1;
     try {

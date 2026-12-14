@@ -16,6 +16,7 @@ import { CinemaAudio } from './audio.js';
 import { SeatPreview } from './preview.js';
 import { SeatMap } from './map.js';
 import { Audience } from './audience.js';
+import { LearningPanel } from './learning.js';
 import { CSS3DObject, CSS3DRenderer } from './lib/addons/CSS3DRenderer.js';
 import {
   BilibiliPlayer,
@@ -63,6 +64,11 @@ const dom = {
   previewCaption: $('.preview__caption'),
   loaderLevel: $('.loader__level'),
   loaderPercent: $('.loader__percent'),
+  learningPanel: $('.learning-panel'),
+  learningStatusHint: $('.dock__learning-status'),
+  learningStatus: $('.learning-panel__label'),
+  learningStatusText: $('.learning-panel__message'),
+  learningWords: $('.learning-panel__words'),
 };
 
 // The preloader: the battery from the film's first shot, charging as the demo loads.
@@ -89,6 +95,26 @@ const sheetLayout = window.matchMedia('(max-width: 900px), (max-height: 720px)')
 const seatName = (seat) => `${ROW_NUMBERS[seat.row]}排${seat.number}座`;
 
 async function start() {
+  const learningPanel = new LearningPanel({
+    panel: dom.learningPanel,
+    statusHint: dom.learningStatusHint,
+    status: dom.learningStatus,
+    statusText: dom.learningStatusText,
+    list: dom.learningWords,
+    getStatus: () => window.cinemaDesktop?.getLearningStatus?.(),
+    onStatus: (callback) => window.cinemaDesktop?.onLearningStatus?.(callback),
+    onCue: (callback) => window.cinemaDesktop?.onLearningCue?.(callback),
+  });
+  window.cinemaLearning = learningPanel;
+  void learningPanel.init();
+  const updatePlayerShellMetrics = () => {
+    document.documentElement.style.setProperty(
+      '--player-shell-height',
+      `${dom.playerShell.offsetHeight}px`,
+    );
+  };
+  updatePlayerShellMetrics();
+  new ResizeObserver(updatePlayerShellMetrics).observe(dom.playerShell);
   // three.js and the demo's code have loaded.
   progress(30);
   // The room is a broad light stage behind the video. Keep its GPU cost secondary and let
@@ -257,6 +283,7 @@ async function start() {
     camera.updateProjectionMatrix();
     renderer.setSize(width, height);
     cssRenderer.setSize(width, height);
+    updatePlayerShellMetrics();
   }
   resize();
   window.addEventListener('resize', resize);
@@ -487,6 +514,7 @@ async function start() {
     event.preventDefault();
     const hidden = dom.playerShell.classList.toggle('is-hidden');
     dom.playerShell.setAttribute('aria-hidden', String(hidden));
+    document.body.classList.toggle('player-shell-hidden', hidden);
     dom.qualityMenu.hidden = true;
     dom.quality.setAttribute('aria-expanded', 'false');
     dom.volumePopover.hidden = true;
@@ -639,10 +667,17 @@ async function start() {
       bilibiliPlayer?.currentSource?.title || dom.title.textContent || '',
     ).trim();
     const keywords = bilibiliPlayer?.currentSource?.keywords || [];
+    const source = bilibiliPlayer?.currentSource || null;
     const playback = hasPlayback && title
       ? {
         title,
         keywords,
+        playbackId: bilibiliPlayer ? bilibiliPlayer.sourceIndex + 1 : 1,
+        platform: source?.platform || 'local',
+        bvid: source?.bvid || '',
+        bangumiId: source?.bangumiId || '',
+        playKey: source?.playKey || '',
+        localPath: source?.localPath || '',
         progressSeconds: Math.max(0, Math.round(timeline.current - timeline.start)),
         durationSeconds: timeline.duration > 0 ? Math.round(timeline.duration) : null,
         playing: bilibiliPlayer

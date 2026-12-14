@@ -37,6 +37,7 @@ A new take on the 2016 [Cinema Seat Preview Experiment](https://github.com/codro
 - `Ctrl+Y` closes or opens the black curtain shape configured for the current video. While
   it is open, `Ctrl+Up` shortens the top curtain by 1%, and `Ctrl+Down` extends it by 1%.
 - `Ctrl+N` toggles the optional NPC test audience.
+- `Ctrl+Shift+L` starts or stops local English vocabulary recognition for the current video.
 - On the map, Tab in, then use the arrow keys and Enter.
 
 ## Installation
@@ -142,6 +143,10 @@ absorption, and a seat-aware convolution reverb at 80%. Seat flights move the HR
 reflection paths continuously, while the room profile crossfades after the listener settles.
 A 220 Hz low shelf and fixed loudness compensation add body without making the whole signal
 louder.
+Before those cinema effects, an optional local English recognizer receives eight-second
+mono chunks with a short overlap. The raw tap is intentionally taken before HRTF, room
+reflections and volume attenuation, so muted or spatially mixed playback still produces a
+clean signal for speech recognition.
 The quality control reports the actual decoded resolution, not only Bilibili's selected QN.
 The preferred quality defaults to 1080P and is persisted with playback state; after a logged-in
 video becomes ready, the guest bridge waits for the quality menu and applies the preference.
@@ -158,6 +163,78 @@ black and the default catalog entry is not loaded until the user presses play or
 
 For a browser-only preview of the original demo, serve the directory with a static server
 that supports range requests, for example `npx serve .`.
+
+## Local English vocabulary
+
+When the local Whisper model and runtime are present, CinemaSeat transcribes English film
+dialogue after `Ctrl+Shift+L` is pressed. Matching CET-4, CET-6 and IELTS words or phrases
+appear above the player in five fixed slots. Each card stays in its slot for eleven seconds.
+New cards use the next free slot, existing cards do not move, and cues are skipped while all
+five slots are occupied. Empty slots are invisible.
+Displayed words enter a ten-minute in-memory cooldown and are not shown again during that
+window. When the player is hidden with Escape, an enabled learning display remains visible
+and moves down to the former bottom edge of the player. The matcher maps inflected forms back
+to their dictionary headword, for example `committed` to `commit`, and checks curated
+multi-word phrases before individual words. Entries ranked among roughly the 2,200 most
+common contemporary words are skipped, while phrases remain eligible.
+
+Expected local files:
+
+```text
+.local\models\whisper\ggml-distil-small.en.bin
+.local\bin\whisper\Release\whisper-server.exe
+.local\models\qwen3.5-4b\Qwen3.5-4B-Q4_K_M.gguf
+.local\bin\llama.cpp\llama-server.exe
+```
+
+`.local/` is ignored by Git. Models, runtimes, generated learning data, Electron playback
+state and the B站 login/WebView profile stay inside the project checkout, so deleting the
+project also removes these large local assets.
+
+The default model is the English-only Distil-Whisper `small.en` GGML file and the runtime is
+the official x64 OpenBLAS build. Recognition starts disabled; after `Ctrl+Shift+L`, the
+server starts lazily on the first complete audio chunk and stays loaded while CinemaSeat is
+running. No model inference or vocabulary lookup uses the network.
+
+When Qwen3.5-4B and `llama-server.exe` are available, the first roughly two minutes of
+accepted dialogue are also sent as one batch to Qwen. It selects movie-specific words and
+phrases, estimates their learning level, and supplies concise Chinese definitions. Every
+term is checked against the original transcript before use; terms containing ellipses,
+missing from the dialogue or failing the JSON schema are discarded. Later batches run about
+every three minutes. Existing ECDICT exam tags take precedence over Qwen's estimates.
+
+Generated movie vocabularies are stored under `.local\learning\movies\`, keyed by title,
+keywords and episode identity. Cross-film entries are recorded in
+`.local\learning\personal-vocabulary.json`. Qwen is loaded only when a vocabulary batch is
+ready, and its server stops when recognition is disabled or CinemaSeat exits.
+
+The paths can be overridden with `CINEMA_SEAT_WHISPER_MODEL` and
+`CINEMA_SEAT_WHISPER_SERVER`. Set `CINEMA_SEAT_LEARNING_ENABLED=0` to disable capture and
+inference without removing the files.
+
+Qwen paths can be overridden with `CINEMA_SEAT_QWEN_MODEL`, `CINEMA_SEAT_QWEN_SERVER` and
+`CINEMA_SEAT_LEARNING_DATA`. Set `CINEMA_SEAT_QWEN_ENABLED=0` to keep Whisper vocabulary
+recognition without running the dynamic movie lexicon.
+
+`data/exam-vocabulary.json` is generated from MIT-licensed
+[ECDICT](https://github.com/skywind3000/ECDICT) tags plus the curated phrase set in
+`data/exam-phrases.json`. Rebuild it with:
+
+```powershell
+node tools/build-exam-vocabulary.mjs "$env:TEMP\cinema-ecdict.csv"
+```
+
+Run a real local recognition check against whisper.cpp's JFK sample with:
+
+```powershell
+node tools/qa-learning.mjs
+```
+
+Run a complete Qwen vocabulary-generation and persistence check with:
+
+```powershell
+node tools/qa-qwen.mjs
+```
 
 ## Credits
 

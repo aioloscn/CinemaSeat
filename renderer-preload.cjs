@@ -17,6 +17,9 @@ contextBridge.exposeInMainWorld('cinemaDesktop', Object.freeze({
   publishSnapshot: (snapshot) => ipcRenderer.send('cinema:snapshot-publish', snapshot),
   getSnapshotStatus: () => ipcRenderer.invoke('cinema:snapshot-status'),
   syncAudience: () => ipcRenderer.invoke('cinema:audience-sync'),
+  getLearningStatus: () => ipcRenderer.invoke('cinema:learning-status'),
+  submitLearningAudio: (payload) => ipcRenderer.send('cinema:learning-audio', payload),
+  resetLearningAudio: (payload) => ipcRenderer.send('cinema:learning-reset', payload),
   onAudienceEvent: (callback) => {
     if (typeof callback !== 'function') return () => {};
     const handler = (_event, payload) => callback(payload);
@@ -34,6 +37,18 @@ contextBridge.exposeInMainWorld('cinemaDesktop', Object.freeze({
     const handler = (_event, key) => callback(String(key || ''));
     ipcRenderer.on('cinema:player-key', handler);
     return () => ipcRenderer.removeListener('cinema:player-key', handler);
+  },
+  onLearningStatus: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('cinema:learning-status', handler);
+    return () => ipcRenderer.removeListener('cinema:learning-status', handler);
+  },
+  onLearningCue: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('cinema:learning-cue', handler);
+    return () => ipcRenderer.removeListener('cinema:learning-cue', handler);
   },
   onBilibiliInvalidVideo: (callback) => {
     if (typeof callback !== 'function') return () => {};

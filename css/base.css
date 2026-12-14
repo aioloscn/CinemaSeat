@@ -230,6 +230,178 @@ input[type='range']:focus-visible {
   pointer-events: auto;
 }
 
+/* Local film-audio vocabulary beside the screen. */
+.learning-panel {
+  position: fixed;
+  z-index: 1120;
+  left: 50%;
+  bottom: calc(var(--page-padding) + var(--player-shell-height, 5.5rem) + 0.85rem);
+  width: min(92rem, calc(100vw - 2rem));
+  transform: translate(-50%, 0);
+  pointer-events: none;
+  transition: bottom 0.38s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.22s,
+    transform 0.38s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.dock__learning-status {
+  position: fixed;
+  z-index: 1130;
+  left: var(--page-padding);
+  bottom: calc(var(--page-padding) + 0.55rem);
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 7.5rem;
+  max-width: 100%;
+  padding: 0.48rem 0.7rem;
+  border: 1px solid var(--glass-border);
+  border-radius: 999px;
+  background: rgba(255, 240, 225, 0.055);
+  color: var(--color-text-dim);
+  font-size: 0.76rem;
+  transition: opacity 0.22s, transform 0.38s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+body.player-shell-hidden .dock__learning-status:not(.is-persistent) {
+  opacity: 0;
+  transform: translateY(calc(100% + var(--page-padding) + 0.35rem));
+  pointer-events: none;
+}
+
+body.player-shell-hidden .learning-panel.is-persistent {
+  bottom: var(--page-padding);
+}
+
+body.player-shell-hidden .learning-panel:not(.is-persistent) {
+  opacity: 0;
+  transform: translate(-50%, 0.7rem);
+}
+
+.learning-panel__dot {
+  width: 0.42rem;
+  height: 0.42rem;
+  border-radius: 50%;
+  background: rgba(243, 237, 230, 0.32);
+  box-shadow: 0 0 0.65rem rgba(243, 237, 230, 0.18);
+}
+
+.dock__learning-status[data-state='idle'] .learning-panel__dot,
+.dock__learning-status[data-state='ready'] .learning-panel__dot {
+  background: #5ce4b0;
+  box-shadow: 0 0 0.7rem rgba(92, 228, 176, 0.48);
+}
+
+.dock__learning-status[data-state='starting'] .learning-panel__dot,
+.dock__learning-status[data-state='transcribing'] .learning-panel__dot {
+  background: var(--color-amber);
+  box-shadow: 0 0 0.7rem rgba(246, 168, 76, 0.48);
+}
+
+.dock__learning-status[data-state='error'] .learning-panel__dot {
+  background: #ff7b73;
+  box-shadow: 0 0 0.7rem rgba(255, 123, 115, 0.48);
+}
+
+.learning-panel__label {
+  color: var(--color-text);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.learning-panel__message {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.learning-panel__words {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  align-items: stretch;
+  gap: 0.8rem;
+  overflow: hidden;
+}
+
+.learning-slot {
+  min-width: 0;
+  min-height: 9.75rem;
+  overflow: hidden;
+}
+
+.learning-card {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  padding: 1.15rem 1.2rem 1.2rem;
+  border: 1px solid var(--glass-border);
+  border-left: 3px solid var(--color-amber);
+  border-radius: 18px;
+  background: var(--glass-strong);
+  -webkit-backdrop-filter: var(--blur);
+  backdrop-filter: var(--blur);
+  box-shadow: 0 0.8rem 2rem rgba(0, 0, 0, 0.28);
+  animation: learningCardIn 0.24s ease-out both;
+}
+
+.learning-card__head,
+.learning-card__meta {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.38rem 0.55rem;
+}
+
+.learning-card__head {
+  padding-right: 2rem;
+}
+
+.learning-card__word {
+  color: var(--color-text);
+  font-size: 22px;
+  line-height: 1.2;
+}
+
+.learning-card__meta {
+  margin-top: 0.4rem;
+}
+
+.learning-card__phonetic {
+  color: var(--color-text-dim);
+  font-size: 14px;
+}
+
+.learning-card__tag {
+  padding: 0.12rem 0.46rem;
+  border-radius: 999px;
+  background: rgba(246, 168, 76, 0.16);
+  color: #ffc27c;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.035em;
+}
+
+.learning-card__translation {
+  margin: 0.56rem 0 0;
+  line-height: 1.5;
+  color: var(--color-text);
+  font-size: 16px;
+}
+
+@keyframes learningCardIn {
+  from {
+    opacity: 0;
+    transform: translateY(0.35rem);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 /* The seat panel: preview and map */
 .panel {
   position: fixed;
@@ -975,10 +1147,19 @@ input[type='range']:focus-visible {
   .dock__film {
     display: none;
   }
+
+  .dock__learning-status {
+    max-width: 11rem;
+  }
 }
 
 /* Small screens: the seat map is a sheet that slides up from the bottom */
 @media screen and (max-width: 900px), screen and (max-height: 720px) {
+  .learning-panel {
+    bottom: calc(var(--page-padding) + var(--player-shell-height, 5.5rem) + 0.65rem);
+    width: calc(100vw - var(--page-padding) * 2);
+  }
+
   .panel {
     top: auto;
     left: 0;
@@ -1065,6 +1246,19 @@ input[type='range']:focus-visible {
     width: calc(100vw - 2rem);
   }
 
+  .learning-panel {
+    bottom: calc(var(--page-padding) + var(--player-shell-height, 5.5rem) + 0.55rem);
+    width: calc(100vw - var(--page-padding) * 2);
+  }
+
+  .learning-panel__words {
+    gap: 0.45rem;
+  }
+
+  .learning-card {
+    padding: 0.82rem 0.8rem 0.86rem;
+  }
+
   /* Two rows: progress on top, the controls below */
   .dock {
     width: 100%;
@@ -1073,6 +1267,10 @@ input[type='range']:focus-visible {
     gap: 0.45rem;
     padding: 0.55rem 0.5rem 0.5rem;
     border-radius: 1.5rem;
+  }
+
+  .dock__learning-status {
+    max-width: calc(100vw - var(--page-padding) * 2);
   }
 
   .dock__button {
@@ -1102,6 +1300,10 @@ input[type='range']:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .learning-card {
+    animation: none;
+  }
+
   .panel,
   .panel.is-open,
   .player-shell,

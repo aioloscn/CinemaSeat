@@ -7,6 +7,10 @@ import { basename, dirname, extname, join, relative, resolve, sep } from 'node:p
 import { fileURLToPath } from 'node:url';
 import { CinemaLiveAudienceClient } from './electron/cinema-live-client.mjs';
 import {
+  CinemaLearningService,
+  defaultLearningConfig,
+} from './electron/cinema-asr-service.mjs';
+import {
   defaultSnapshotDiscoveryFile,
   startCinemaSeatSnapshotRuntime,
   stopCinemaSeatSnapshotRuntime,
@@ -21,9 +25,14 @@ const bilibiliPartition = 'persist:cinema-bilibili';
 const smokeTest = process.argv.includes('--smoke-test');
 const localSmokeTest = smokeTest && process.argv.includes('--smoke-local');
 const persistenceSmoke = smokeTest && process.argv.includes('--smoke-persistence');
+const learningSmokeTest = smokeTest && process.env.CINEMA_SEAT_SMOKE_LEARNING === '1';
 const createShortcutRequested = process.argv.includes('--create-desktop-shortcut');
 if (smokeTest) {
   app.setPath('userData', join(app.getPath('temp'), 'cinema-seat-smoke-profile'));
+} else {
+  const portableUserData = join(projectRoot, '.local', 'user-data');
+  mkdirSync(portableUserData, { recursive: true });
+  app.setPath('userData', portableUserData);
 }
 const playbackStatePath = join(app.getPath('userData'), 'playback-state.json');
 
@@ -76,6 +85,7 @@ let nativeScreenLightingReady = false;
 let lastScreenLightingAt = 0;
 let qualityGeneration = 0;
 let qualityQueue = Promise.resolve();
+let learningService = null;
 const mediaControlToken = randomUUID();
 
 app.setName('Cinema Seat');
@@ -603,6 +613,12 @@ function installWebviewPolicy(window) {
 
 function handleElectronPlayerInput(event, input) {
   if (input.type !== 'keyDown' || input.isAutoRepeat) return;
+  if (input.control && input.shift && !input.alt && !input.meta
+    && String(input.key || '').toLowerCase() === 'l') {
+    event.preventDefault();
+    learningService?.toggleActive();
+    return;
+  }
   if (input.control && !input.alt && !input.meta
     && String(input.key || '').toLowerCase() === 'y') {
     event.preventDefault();
@@ -1264,9 +1280,90 @@ async function runSmokeTest(window) {
           seatColourChanged,
         };
       })()`);
+      let learningCardsSmoke = null;
+      if (process.env.CINEMA_SEAT_SMOKE_LEARNING_CARDS === '1') {
+        await window.webContents.executeJavaScript(`(() => {
+          window.cinemaLearning.applyStatus({
+            available: true,
+            active: true,
+            state: 'idle',
+            message: '本地生词识别已就绪',
+          });
+          window.cinemaLearning.showCue({
+            transcript: 'The reluctant witness will take every consequence into account.',
+            words: [
+              {
+                word: 'reluctant', phonetic: "ri'lʌktənt", translation: '不情愿的；勉强的',
+                labels: ['IELTS', 'CET-6'],
+              },
+              {
+                word: 'consequence', phonetic: "'kɒnsikwəns", translation: '结果；后果；重要性',
+                labels: ['IELTS', 'CET-6'],
+              },
+            ],
+          });
+          window.cinemaLearning.showCue({
+            transcript: 'Their commitment changed what the inspection would perceive under scrutiny.',
+            words: [
+              {
+                word: 'reluctant', phonetic: "ri'lʌktənt", translation: '不情愿的；勉强的',
+                labels: ['IELTS', 'CET-6'],
+              },
+              {
+                word: 'take into account', phonetic: '', translation: '考虑到；把……纳入考虑',
+                labels: ['IELTS', 'CET-6'],
+              },
+              {
+                word: 'commitment', phonetic: "kә'mitmәnt", translation: '承诺；投入；献身',
+                labels: ['IELTS', 'CET-6'],
+              },
+              {
+                word: 'perceive', phonetic: "pә'si:v", translation: '察觉；理解；认为',
+                labels: ['IELTS', 'CET-6'],
+              },
+              {
+                word: 'scrutiny', phonetic: "'skru:tini", translation: '仔细检查；详细审查',
+                labels: ['IELTS'],
+              },
+            ],
+          });
+        })()`);
+        await new Promise((resolveWait) => setTimeout(resolveWait, 450));
+        learningCardsSmoke = await window.webContents.executeJavaScript(`(() => ({
+          slotCount: document.querySelectorAll('.learning-slot').length,
+          filledSlots: document.querySelectorAll('.learning-slot.is-filled').length,
+          words: [...document.querySelectorAll('.learning-card__word')].map((node) => node.textContent),
+          skipped: window.cinemaLearningStats.skippedForFullSlots,
+          cooldownSkipped: window.cinemaLearningStats.skippedByCooldown,
+          hasContext: Boolean(document.querySelector('.learning-card__context')),
+          hasHeardLabel: document.body.textContent.includes('听到'),
+        }))()`);
+      }
       const image = await window.webContents.capturePage();
       const screenshot = join(app.getPath('temp'), 'cinema-seat-smoke.png');
       await writeFile(screenshot, image.toPNG());
+      const learningLayoutSmoke = learningCardsSmoke
+        ? await window.webContents.executeJavaScript(`(async () => {
+            const wait = (ms) => new Promise((resolveWait) => setTimeout(resolveWait, ms));
+            const panel = document.querySelector('.learning-panel');
+            const status = document.querySelector('.dock__learning-status');
+            const shownBottom = panel.getBoundingClientRect().bottom;
+            window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            await wait(450);
+            const hiddenBottom = panel.getBoundingClientRect().bottom;
+            const result = {
+              bodyHidden: document.body.classList.contains('player-shell-hidden'),
+              panelHidden: panel.hidden,
+              statusOpacity: Number(getComputedStyle(status).opacity),
+              shownBottom,
+              hiddenBottom,
+              movedDown: hiddenBottom > shownBottom + 20,
+            };
+            window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            await wait(450);
+            return result;
+          })()`)
+        : null;
       const labelUpdatesBeforeIdle = await window.webContents.executeJavaScript(
         'window.cinemaAudienceDebug.labelState().updateCount',
       );
@@ -2183,11 +2280,97 @@ async function runSmokeTest(window) {
         before: mediaControlBefore.volumePercent,
         after: mediaControlResult.playback?.volumePercent,
       };
+      let learningShortcut = null;
+      if (learningSmokeTest) {
+        const dispatchLearningToggle = () => {
+          let prevented = false;
+          handleElectronPlayerInput({
+            preventDefault() {
+              prevented = true;
+            },
+          }, {
+            type: 'keyDown',
+            key: 'L',
+            code: 'KeyL',
+            control: true,
+            shift: true,
+            alt: false,
+            meta: false,
+            isAutoRepeat: false,
+          });
+          return prevented;
+        };
+        const before = learningService?.snapshot().active;
+        const playbackBefore = await window.webContents.executeJavaScript(
+          'window.cinemaPlayer.debugState().paused',
+        );
+        const preventedOff = dispatchLearningToggle();
+        await new Promise((resolveWait) => setTimeout(resolveWait, 350));
+        const off = learningService?.snapshot().active;
+        const playbackOff = await window.webContents.executeJavaScript(
+          'window.cinemaPlayer.debugState().paused',
+        );
+        const preventedOn = dispatchLearningToggle();
+        await new Promise((resolveWait) => setTimeout(resolveWait, 350));
+        const on = learningService?.snapshot().active;
+        const playbackOn = await window.webContents.executeJavaScript(
+          'window.cinemaPlayer.debugState().paused',
+        );
+        learningShortcut = {
+          before,
+          off,
+          on,
+          preventedOff,
+          preventedOn,
+          playbackBefore,
+          playbackOff,
+          playbackOn,
+        };
+      }
+      const learningSmoke = {
+        enabled: learningSmokeTest,
+        status: learningService?.snapshot() || null,
+        ui: await window.webContents.executeJavaScript(`(() => ({
+          statusState: document.querySelector('.dock__learning-status')?.dataset.state || '',
+          statusHidden: Boolean(document.querySelector('.dock__learning-status')?.hidden),
+          panelHidden: Boolean(document.querySelector('.learning-panel')?.hidden),
+          cardCount: document.querySelectorAll('.learning-card').length,
+          stats: window.cinemaLearningStats || null,
+        }))()`).catch(() => null),
+      };
       const controls = { paused, muted, seekedTo };
       const curtainStartsUnconfigured = !curtainClosed.classOff
         && curtainClosed.dataOff === false
         && curtainClosed.clip.includes('polygon(');
       const ok = audioProbe?.ready
+        && (!learningCardsSmoke || (
+          learningCardsSmoke.slotCount === 5
+          && learningCardsSmoke.filledSlots === 5
+          && learningCardsSmoke.words.length === 5
+          && learningCardsSmoke.skipped === 1
+          && learningCardsSmoke.cooldownSkipped === 1
+          && !learningCardsSmoke.hasContext
+          && !learningCardsSmoke.hasHeardLabel
+        ))
+        && (!learningLayoutSmoke || (
+          learningLayoutSmoke.bodyHidden
+          && !learningLayoutSmoke.panelHidden
+          && learningLayoutSmoke.statusOpacity > 0.9
+          && learningLayoutSmoke.movedDown
+        ))
+        && (!learningSmokeTest || (
+          learningSmoke.status?.available
+          && learningSmoke.status?.active
+          && learningSmoke.status?.acceptedChunks > 0
+          && learningSmoke.status?.inferenceCount > 0
+          && learningSmoke.ui?.statusHidden === false
+          && learningShortcut?.preventedOff
+          && learningShortcut?.off === false
+          && learningShortcut?.preventedOn
+          && learningShortcut?.on === true
+          && learningShortcut?.playbackOff === learningShortcut?.playbackBefore
+          && learningShortcut?.playbackOn === learningShortcut?.playbackBefore
+        ))
         && mediaControlSmoke.responseOk
         && mediaControlSmoke.status === 'APPLIED'
         && mediaControlSmoke.pauseStatus === 'APPLIED'
@@ -2418,6 +2601,8 @@ async function runSmokeTest(window) {
         cssUpdatesBeforeIdle,
         cssUpdatesAfterIdle,
         previewPipelineWarmed,
+        learningCardsSmoke,
+        learningLayoutSmoke,
         pendingBubbleFlow,
         npcEnabled,
         npcDisabled,
@@ -2439,6 +2624,8 @@ async function runSmokeTest(window) {
         spaceKeyState,
         keyboardState,
         mediaControlSmoke,
+        learningShortcut,
+        learningSmoke,
       }));
       if (ok) {
         window.close();
@@ -2558,12 +2745,44 @@ ipcMain.on('cinema:screen-light-fallback', (event) => {
 ipcMain.on('cinema:snapshot-publish', (event, payload) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) return;
   audienceSnapshotRuntime?.server?.update(payload);
+  const playback = payload?.playback;
+  if (playback) {
+    learningService?.setPlaybackContext({
+      title: playback.title,
+      keywords: playback.keywords,
+      playbackId: playback.playbackId,
+      platform: playback.platform,
+      bvid: playback.bvid,
+      bangumiId: playback.bangumiId,
+      playKey: playback.playKey,
+      localPath: playback.localPath,
+    });
+  }
 });
 ipcMain.handle('cinema:audience-sync', async () => {
   const viewers = await audienceLiveClient?.requestAudienceSync();
   return { viewers: Array.isArray(viewers) ? viewers : [] };
 });
 ipcMain.handle('cinema:snapshot-status', () => ({ ...audienceSnapshotStatus }));
+ipcMain.handle('cinema:learning-status', () => learningService?.snapshot() || {
+  available: false,
+  enabled: false,
+  state: 'unavailable',
+  message: '本地生词识别尚未启动',
+  vocabularyEntries: 0,
+});
+ipcMain.on('cinema:learning-audio', (event, payload) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return;
+  const bytes = payload?.pcm instanceof ArrayBuffer
+    ? payload.pcm.byteLength
+    : ArrayBuffer.isView(payload?.pcm) ? payload.pcm.byteLength : 0;
+  if (bytes <= 0 || bytes > 8 * 1024 * 1024) return;
+  learningService?.acceptAudio(payload);
+});
+ipcMain.on('cinema:learning-reset', (event, payload) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return;
+  learningService?.reset(payload);
+});
 
 app.whenReady().then(async () => {
   app.setAppUserModelId('com.cinema.seat');
@@ -2573,6 +2792,17 @@ app.whenReady().then(async () => {
   await seedPersistenceSmokeState();
   const url = await startStaticServer();
   await startAudienceSnapshotServer();
+  const learningConfig = defaultLearningConfig();
+  learningService = new CinemaLearningService({
+    ...learningConfig,
+    enabled: learningConfig.enabled && (!smokeTest || learningSmokeTest),
+    vocabularyPath: join(projectRoot, 'data', 'exam-vocabulary.json'),
+    threads: 8,
+    onStatus: (status) => sendToMainWindow('cinema:learning-status', status),
+    onCue: (cue) => sendToMainWindow('cinema:learning-cue', cue),
+  });
+  await learningService.init();
+  if (learningSmokeTest) learningService.setActive(true);
   mainWindow = createMainWindow(url);
   startAudienceLiveClient();
   if (createShortcutRequested) {
@@ -2588,12 +2818,17 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => app.quit());
+process.once('exit', () => {
+  void learningService?.stop();
+});
 app.on('before-quit', () => {
   stopVideosConfigWatcher();
   flushPlaybackStateSync();
   clearTimeout(screenLightingFallbackTimer);
   screenLightingFallbackTimer = null;
   stopScreenLighting();
+  void learningService?.stop();
+  learningService = null;
   audienceLiveClient?.stop();
   audienceLiveClient = null;
   void stopCinemaSeatSnapshotRuntime(audienceSnapshotRuntime);

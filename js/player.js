@@ -507,6 +507,9 @@ export class BilibiliPlayer {
     this.volumePreference = 1;
     this.mutedPreference = false;
     this.previewCaptureActive = false;
+    this.learningEnabled = false;
+    this.learningActive = false;
+    this.unsubscribeLearningStatus = null;
     this.bilibiliLoggedIn = false;
     this.qualityAutoRetryKey = '';
     this.autoplay = false;
@@ -718,9 +721,21 @@ export class BilibiliPlayer {
     this.healthTimer = 0;
     this.unsubscribeInvalidVideo?.();
     this.unsubscribeInvalidVideo = null;
+    this.unsubscribeLearningStatus?.();
+    this.unsubscribeLearningStatus = null;
   }
 
   async init() {
+    this.unsubscribeLearningStatus = globalThis.cinemaDesktop?.onLearningStatus?.(
+      (status) => this.applyLearningStatus(status),
+    ) || null;
+    try {
+      const learningStatus = await globalThis.cinemaDesktop?.getLearningStatus?.();
+      this.applyLearningStatus(learningStatus);
+    } catch {
+      this.learningEnabled = false;
+      this.learningActive = false;
+    }
     try {
       this.bilibiliLoggedIn = Boolean(
         await globalThis.cinemaDesktop?.getBilibiliLoginStatus?.(),
@@ -840,6 +855,14 @@ export class BilibiliPlayer {
 
   handleGuestEvent(payload) {
     if (!payload || typeof payload !== 'object') return;
+    if (payload.type === 'learning-audio') {
+      globalThis.cinemaDesktop?.submitLearningAudio?.(payload);
+      return;
+    }
+    if (payload.type === 'learning-reset') {
+      globalThis.cinemaDesktop?.resetLearningAudio?.(payload);
+      return;
+    }
     if (payload.type === 'screen-light') {
       this.onScreenLight?.(payload);
       return;
@@ -986,6 +1009,21 @@ export class BilibiliPlayer {
     }
   }
 
+  applyLearningStatus(status) {
+    const enabled = Boolean(status?.available);
+    const active = enabled && Boolean(status?.active);
+    const changed = enabled !== this.learningEnabled || active !== this.learningActive;
+    this.learningEnabled = enabled;
+    this.learningActive = active;
+    if (changed && this.webview) {
+      this.send({
+        type: 'learning-capture',
+        active: this.learningEnabled && this.learningActive,
+      });
+    }
+    return active;
+  }
+
   publishState(next, force = false) {
     const previous = this.state;
     this.state = Object.freeze({ ...this.state, ...next, playbackId: next.playbackId ?? this.state.playbackId });
@@ -1076,6 +1114,7 @@ export class BilibiliPlayer {
       volumePercent: source.volumePercent,
       muted: this.mutedPreference,
       previewCapture: this.previewCaptureActive,
+      learningCapture: this.learningEnabled && this.learningActive,
     });
   }
 

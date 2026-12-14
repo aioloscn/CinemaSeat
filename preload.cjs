@@ -11,6 +11,9 @@ const PREVIEW_FRAME_WIDTH = 320;
 const PREVIEW_FRAME_HEIGHT = 180;
 const LIGHT_CELLS_X = 8;
 const LIGHT_CELLS_Y = 3;
+const LEARNING_CHUNK_SECONDS = 8;
+const LEARNING_OVERLAP_SECONDS = 0.8;
+const LEARNING_MIN_FLUSH_SECONDS = 2.4;
 const ACOUSTIC_PROFILE_VERSION = 1;
 const ACOUSTIC_CROSSFADE_SECONDS = 0.45;
 const DRY_MIX = 0.55;
@@ -37,6 +40,7 @@ let config = {
   volumePercent: 100,
   muted: false,
   previewCapture: false,
+  learningCapture: false,
 };
 let video = null;
 let attachedToken = 0;
@@ -66,6 +70,12 @@ let previewTimer = 0;
 let previewFrameSequence = 0;
 let previewCaptureActive = false;
 let spatialAudio = null;
+let learningTap = null;
+let learningPcm = null;
+let learningSampleRate = 0;
+let learningLength = 0;
+let learningStartSeconds = 0;
+let learningSequence = 0;
 let reverbProfileTimer = 0;
 let spatialAudioState = {
   ready: false,
@@ -204,10 +214,135 @@ function applyPlaybackLevel() {
   }
 }
 
+function disposeLearningTap() {
+  if (!learningTap) return;
+  learningTap.processor.onaudioprocess = null;
+  try {
+    learningTap.source.disconnect(learningTap.processor);
+  } catch {}
+  try {
+    learningTap.processor.disconnect();
+  } catch {}
+  try {
+    learningTap.sink.disconnect();
+  } catch {}
+  learningTap = null;
+  learningPcm = null;
+  learningSampleRate = 0;
+  learningLength = 0;
+}
+
+function resetLearningBuffer({ flush = false, notify = false, reason = '' } = {}) {
+  if (flush) flushLearningChunk(LEARNING_MIN_FLUSH_SECONDS);
+  learningLength = 0;
+  learningStartSeconds = finiteTime(video?.currentTime) || 0;
+  if (notify) {
+    send('learning-reset', {
+      playbackId: config.playbackId,
+      currentTime: learningStartSeconds,
+      reason,
+    });
+  }
+}
+
+function flushLearningChunk(minimumSeconds = LEARNING_MIN_FLUSH_SECONDS) {
+  if (!learningPcm || !learningSampleRate || !video) return false;
+  const minimumSamples = Math.ceil(learningSampleRate * minimumSeconds);
+  if (learningLength < minimumSamples) return false;
+  const samples = learningPcm.slice(0, learningLength);
+  send('learning-audio', {
+    playbackId: config.playbackId,
+    sequence: ++learningSequence,
+    startSeconds: Math.max(0, learningStartSeconds),
+    endSeconds: Math.max(0, learningStartSeconds + learningLength / learningSampleRate),
+    sampleRate: learningSampleRate,
+    channels: 1,
+    pcm: samples.buffer,
+    observedAtMs: Date.now(),
+  });
+  learningLength = 0;
+  learningStartSeconds = finiteTime(video.currentTime) || 0;
+  return true;
+}
+
+function ensureLearningBuffer(sampleRate) {
+  if (learningPcm && learningSampleRate === sampleRate) return;
+  learningSampleRate = sampleRate;
+  learningPcm = new Int16Array(
+    Math.ceil(sampleRate * (LEARNING_CHUNK_SECONDS + 1)),
+  );
+  learningLength = 0;
+  learningStartSeconds = finiteTime(video?.currentTime) || 0;
+}
+
+function mixLearningAudio(inputBuffer) {
+  if (!config.learningCapture || !video || video.paused || video.ended) return;
+  const sampleRate = Number(inputBuffer.sampleRate) || spatialAudio?.context?.sampleRate;
+  if (!sampleRate) return;
+  ensureLearningBuffer(sampleRate);
+  if (!learningPcm) return;
+  const channels = Math.max(1, Math.min(2, inputBuffer.numberOfChannels || 1));
+  const channelData = [];
+  for (let channel = 0; channel < channels; channel++) {
+    channelData.push(inputBuffer.getChannelData(channel));
+  }
+  const frameCount = inputBuffer.length;
+  const chunkSamples = Math.ceil(sampleRate * LEARNING_CHUNK_SECONDS);
+  const overlapSamples = Math.ceil(sampleRate * LEARNING_OVERLAP_SECONDS);
+  let frameOffset = 0;
+  while (frameOffset < frameCount) {
+    if (learningLength === 0) {
+      learningStartSeconds = finiteTime(video.currentTime) || 0;
+    }
+    const available = chunkSamples - learningLength;
+    const take = Math.min(available, frameCount - frameOffset);
+    for (let frame = 0; frame < take; frame++) {
+      let sample = 0;
+      for (const data of channelData) sample += data[frameOffset + frame] || 0;
+      sample = Math.max(-1, Math.min(1, sample / channels));
+      learningPcm[learningLength + frame] = Math.round(
+        sample < 0 ? sample * 32768 : sample * 32767,
+      );
+    }
+    learningLength += take;
+    frameOffset += take;
+    if (learningLength < chunkSamples) continue;
+    const completedStart = learningStartSeconds;
+    flushLearningChunk(LEARNING_CHUNK_SECONDS);
+    const retained = Math.min(overlapSamples, chunkSamples);
+    if (retained > 0 && learningPcm) {
+      learningPcm.copyWithin(0, chunkSamples - retained, chunkSamples);
+      learningLength = retained;
+      learningStartSeconds = completedStart + (chunkSamples - retained) / sampleRate;
+    }
+  }
+}
+
+function ensureLearningTap(context, source) {
+  if (!config.learningCapture || !context || !source) return;
+  if (learningTap
+    && learningTap.context === context
+    && learningTap.source === source) return;
+  disposeLearningTap();
+  const processor = context.createScriptProcessor(4096, 2, 1);
+  const sink = context.createGain();
+  sink.gain.value = 0;
+  processor.onaudioprocess = (event) => mixLearningAudio(event.inputBuffer);
+  source.connect(processor);
+  processor.connect(sink).connect(context.destination);
+  learningTap = {
+    context,
+    source,
+    processor,
+    sink,
+  };
+}
+
 function disposeSpatialAudio() {
   if (!spatialAudio) return;
   clearTimeout(reverbProfileTimer);
   reverbProfileTimer = 0;
+  disposeLearningTap();
   try {
     spatialAudio.source.disconnect();
   } catch {}
@@ -413,6 +548,7 @@ async function ensureSpatialAudio() {
   try {
     const context = new AudioContext();
     const source = context.createMediaElementSource(video);
+    ensureLearningTap(context, source);
     const splitter = context.createChannelSplitter(2);
     const master = context.createGain();
     master.gain.value = playbackMuted
@@ -1053,6 +1189,7 @@ function attachVideo(next) {
     next.addEventListener(name, () => {
       if (token !== attachedToken || video !== next) return;
       if (name === 'loadedmetadata') {
+        resetLearningBuffer();
         applyStart();
         disableDanmaku();
         applyPlaybackIntent();
@@ -1066,9 +1203,18 @@ function attachVideo(next) {
       } else if (name === 'loadeddata' || name === 'canplay' || name === 'playing') {
         scheduleVideoReady();
       } else if (name === 'ended') {
+        flushLearningChunk(LEARNING_MIN_FLUSH_SECONDS);
+        learningLength = 0;
         maybeAdvance('ended');
       } else if (name === 'seeking' || name === 'seeked' || name === 'timeupdate') {
+        if (name === 'seeking') {
+          resetLearningBuffer({ notify: true, reason: 'seek' });
+        }
         maybeAdvance(name);
+      } else if (name === 'pause') {
+        flushLearningChunk(LEARNING_MIN_FLUSH_SECONDS);
+        learningLength = 0;
+        learningStartSeconds = finiteTime(next.currentTime) || 0;
       } else if (name === 'error') {
         const mediaError = next.error;
         send('playback-error', {
@@ -1145,6 +1291,7 @@ ipcRenderer.on(COMMAND_CHANNEL, (_event, command) => {
       muted: command.muted === undefined
         ? playbackMuted : Boolean(command.muted),
       previewCapture: Boolean(command.previewCapture),
+      learningCapture: Boolean(command.learningCapture),
     };
     playbackVolume = config.volume;
     playbackMuted = config.muted || playbackVolume === 0;
@@ -1162,12 +1309,28 @@ ipcRenderer.on(COMMAND_CHANNEL, (_event, command) => {
     }
     if (config.previewCapture) startPreviewCapture();
     else stopPreviewCapture();
+    if (config.learningCapture && spatialAudio) {
+      ensureLearningTap(spatialAudio.context, spatialAudio.source);
+      resetLearningBuffer({ notify: true, reason: 'configure' });
+    } else {
+      disposeLearningTap();
+    }
     emitState(true);
     return;
   }
   if (command.type === 'preview-capture-start') {
     config.previewCapture = true;
     startPreviewCapture();
+    return;
+  }
+  if (command.type === 'learning-capture') {
+    config.learningCapture = Boolean(command.active);
+    if (config.learningCapture && spatialAudio) {
+      ensureLearningTap(spatialAudio.context, spatialAudio.source);
+      resetLearningBuffer({ notify: true, reason: 'learning-start' });
+    } else {
+      disposeLearningTap();
+    }
     return;
   }
   if (command.type === 'preview-capture-stop') {

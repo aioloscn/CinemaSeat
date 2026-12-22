@@ -36,7 +36,7 @@ function readWave(buffer) {
 const projectRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const wavPath = resolve(
   process.argv[2]
-    || 'D:\\whisper.cpp-1.9.6\\samples\\jfk.wav',
+    || join(projectRoot, '.local', 'sources', 'whisper.cpp-1.9.6', 'samples', 'jfk.wav'),
 );
 const audio = readWave(await readFile(wavPath));
 const config = defaultLearningConfig();
@@ -54,6 +54,7 @@ const service = new CinemaLearningService({
   },
 });
 await service.init();
+service.setPlaybackAllowed(true);
 service.setActive(true);
 const accepted = service.acceptAudio({
   playbackId: 1,

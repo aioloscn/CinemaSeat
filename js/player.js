@@ -349,7 +349,7 @@ export function expandSources(config) {
         ? Math.max(1, Number(item?.page) || Number(raw.page) || 1)
         : 1;
       const playKey = platform === 'bilibili'
-        ? bvid ? `video:${bvid}` : `bangumi:${bangumiId}`
+        ? bvid ? `video:${bvid}:p${page}` : `bangumi:${bangumiId}`
         : '';
       const playUrl = platform === 'bilibili'
         ? bvid
@@ -374,6 +374,7 @@ export function expandSources(config) {
         title,
         itemTitle,
         keywords: configuredKeywords(combined.keywords),
+        englishLearning: combined.englishLearning === true,
         volumePercent: configuredVolumePercent(
           combined.volume ?? combined.volumePercent,
           defaultVolumePercent,
@@ -1648,6 +1649,8 @@ export class BilibiliPlayer {
       domReadyLatencyMs: this.domReadyLatencyMs,
       guestReadyLatencyMs: this.guestReadyLatencyMs,
       videoAttachedLatencyMs: this.videoAttachedLatencyMs,
+      learningEnabled: this.learningEnabled,
+      learningActive: this.learningActive,
       autoplay: this.autoplay,
       persistenceEnabled: this.persistenceEnabled,
       restoredFromPersistence: Boolean(this.restoredPlayback),

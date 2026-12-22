@@ -1041,6 +1041,9 @@ function currentState(extra = {}) {
     volume: playbackVolume,
     volumePercent: config.volumePercent,
     effectiveVolume: playbackMuted ? 0 : playbackVolume * (config.volumePercent / 100),
+    learningCapture: Boolean(config.learningCapture),
+    learningTapActive: Boolean(learningTap),
+    learningSequence,
     quality: resolvedQuality,
     decodedQuality: qualityFromResolution(),
     width: Number(video.videoWidth) || 0,
@@ -1110,7 +1113,7 @@ function maybeAdvance(reason) {
   if (video.paused && reason !== 'ended') return;
   const end = activeEnd();
   if (end === null || end <= 0) return;
-  const reachedEnd = reason === 'ended' || video.currentTime + 0.75 >= end;
+  const reachedEnd = reason === 'ended' || video.currentTime >= end;
   if (!reachedEnd) return;
   advanced = true;
   try {

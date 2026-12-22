@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { ExamVocabulary } from '../electron/cinema-exam-vocabulary.mjs';
 import {
+  CinemaLearningService,
   acceptableWhisperSegments,
   pcm16ToWave,
   resamplePcm16,
@@ -15,6 +16,7 @@ import {
   qwenVocabularyEntry,
   validatedQwenItems,
 } from '../electron/cinema-qwen-lexicon.mjs';
+import { expandSources } from '../js/player.js';
 
 function tone({ sampleRate = 16_000, seconds = 3, frequency = 440 } = {}) {
   const samples = new Int16Array(Math.round(sampleRate * seconds));
@@ -59,6 +61,61 @@ test('quiet chunks are skipped before reaching Whisper', () => {
   });
   assert.equal(result.ok, false);
   assert.equal(result.silent, true);
+});
+
+test('English learning is opt-in and inherited by collection items', () => {
+  const sources = expandSources({
+    sources: [
+      {
+        title: 'English Show',
+        url: 'https://www.bilibili.com/video/BV1ENGLISH01',
+        englishLearning: true,
+        items: [
+          { page: 1, title: 'S1E1' },
+          { page: 2, title: 'S1E2', englishLearning: false },
+        ],
+      },
+      {
+        title: 'Chinese Film',
+        url: 'https://www.bilibili.com/video/BV1CHINESE01',
+      },
+    ],
+  });
+  assert.equal(sources.find((source) => source.title === 'English Show · S1E1').englishLearning, true);
+  assert.equal(sources.find((source) => source.title === 'English Show · S1E2').englishLearning, false);
+  assert.equal(sources.find((source) => source.title === 'Chinese Film').englishLearning, false);
+});
+
+test('playback permission blocks and automatically stops learning', async () => {
+  const qwen = {
+    resetCount: 0,
+    suspendCount: 0,
+    snapshot: () => ({}),
+    resetTranscriptWindow() {
+      this.resetCount += 1;
+    },
+    suspend() {
+      this.suspendCount += 1;
+      return Promise.resolve();
+    },
+  };
+  const service = new CinemaLearningService({
+    modelPath: '',
+    serverPath: '',
+    vocabularyPath: '',
+    qwen,
+  });
+  service.available = true;
+  assert.equal(service.toggleActive().active, false);
+  assert.equal(service.state, 'off');
+  service.setPlaybackAllowed(true);
+  assert.equal(service.toggleActive().active, true);
+  const blocked = service.setPlaybackAllowed(false);
+  assert.equal(blocked.active, false);
+  assert.equal(blocked.playbackAllowed, false);
+  assert.equal(service.message, '当前影片未启用英语学习');
+  assert.ok(qwen.resetCount >= 1);
+  assert.ok(qwen.suspendCount >= 1);
 });
 
 test('Whisper segments with confident words keep timestamps and reject hallucination', () => {

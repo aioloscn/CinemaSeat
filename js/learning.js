@@ -23,6 +23,7 @@ export class LearningPanel {
     getStatus,
     onStatus,
     onCue,
+    onStatusApplied = null,
   }) {
     this.panel = panel;
     this.statusHint = statusHint;
@@ -32,6 +33,7 @@ export class LearningPanel {
     this.getStatus = getStatus;
     this.onStatus = onStatus;
     this.onCue = onCue;
+    this.onStatusApplied = onStatusApplied;
     this.unsubscribeStatus = null;
     this.unsubscribeCue = null;
     this.tickTimer = 0;
@@ -88,13 +90,14 @@ export class LearningPanel {
     this.statusText.textContent = {
       idle: '已启用',
       ready: '已就绪',
-      off: 'Ctrl+Shift+L 开启',
+      off: payload.playbackAllowed ? 'Ctrl+Shift+L 开启' : '当前影片未启用',
       starting: '模型加载中',
       transcribing: '识别中',
       unavailable: '不可用',
       error: '识别异常',
       disabled: '已关闭',
     }[state] || message;
+    this.onStatusApplied?.(payload);
     if (!this.active) this.clearSlots();
   }
 

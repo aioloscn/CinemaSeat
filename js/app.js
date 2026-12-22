@@ -104,6 +104,7 @@ async function start() {
     getStatus: () => window.cinemaDesktop?.getLearningStatus?.(),
     onStatus: (callback) => window.cinemaDesktop?.onLearningStatus?.(callback),
     onCue: (callback) => window.cinemaDesktop?.onLearningCue?.(callback),
+    onStatusApplied: (status) => window.cinemaPlayer?.applyLearningStatus?.(status),
   });
   window.cinemaLearning = learningPanel;
   void learningPanel.init();
@@ -672,6 +673,7 @@ async function start() {
       ? {
         title,
         keywords,
+        englishLearning: source?.englishLearning === true,
         playbackId: bilibiliPlayer ? bilibiliPlayer.sourceIndex + 1 : 1,
         platform: source?.platform || 'local',
         bvid: source?.bvid || '',

@@ -7,7 +7,7 @@ const TAG_LABELS = {
 };
 const COMMON_WORD_FREQUENCY = 2200;
 const MAX_PHRASE_WORDS = 5;
-const MIN_WORD_PROBABILITY = 0.35;
+const MIN_WORD_PROBABILITY = 0.45;
 const MAX_CONTEXT_LENGTH = 150;
 const COMMON_FUNCTION_WORDS = new Set([
   'a', 'an', 'and', 'are', 'as', 'at', 'be', 'been', 'being', 'but', 'by',

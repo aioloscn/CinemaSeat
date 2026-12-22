@@ -38,6 +38,8 @@ A new take on the 2016 [Cinema Seat Preview Experiment](https://github.com/codro
   it is open, `Ctrl+Up` shortens the top curtain by 1%, and `Ctrl+Down` extends it by 1%.
 - `Ctrl+N` toggles the optional NPC test audience.
 - `Ctrl+Shift+L` starts or stops local English vocabulary recognition for the current video.
+  It only works when the current catalog entry has `englishLearning: true`; switching to an
+  entry without that flag automatically turns recognition off.
 - On the map, Tab in, then use the arrow keys and Enter.
 
 ## Installation
@@ -77,6 +79,11 @@ default, or on a source/item to override it: UI 90% with source volume 80 output
 Local MP4 collections use `"platform": "local"` and a filesystem `path` on each item.
 They are streamed by the local range server, skip the B站 login and quality flow, and report
 their native 1080P picture directly in the HUD.
+A multi-part B站 video can set `"allPages": true` to turn every `pages[]` entry of that BV
+into a playlist item. This lets one catalog object represent a whole season when its BV
+contains every episode, instead of listing each `page` by hand. The object's `sort` becomes
+the first page's sort value, and later pages increment from it. Explicit `items` with the
+same `page` can still override the generated title, sort, start or end.
 Editing and saving `videos.json` updates the running playlist without restarting playback.
 In a packaged build, place the editable file beside the application executable; if that
 location is not writable, the app falls back to its user-data directory.
@@ -182,6 +189,7 @@ Expected local files:
 
 ```text
 .local\models\whisper\ggml-distil-small.en.bin
+.local\models\whisper\ggml-silero-v5.1.2.bin
 .local\bin\whisper\Release\whisper-server.exe
 .local\models\qwen3.5-4b\Qwen3.5-4B-Q4_K_M.gguf
 .local\bin\llama.cpp\llama-server.exe
@@ -195,6 +203,13 @@ The default model is the English-only Distil-Whisper `small.en` GGML file and th
 the official x64 OpenBLAS build. Recognition starts disabled; after `Ctrl+Shift+L`, the
 server starts lazily on the first complete audio chunk and stays loaded while CinemaSeat is
 running. No model inference or vocabulary lookup uses the network.
+Whisper runs with Silero VAD so music, studio idents and silent openings do not reach the
+English-only recognizer as dialogue. Segments with low speech probability, weak log
+probability or fewer than two recognized words are also discarded.
+
+`englishLearning` is an opt-in boolean on a `videos.json` entry. Collection values are
+inherited by their items and can be overridden per item. Entries without the flag keep the
+learning shortcut disabled and cannot consume model resources accidentally.
 
 When Qwen3.5-4B and `llama-server.exe` are available, the first roughly two minutes of
 accepted dialogue are also sent as one batch to Qwen. It selects movie-specific words and
@@ -211,8 +226,8 @@ keywords and episode identity. Cross-film entries are recorded in
 ready, and its server stops when recognition is disabled or CinemaSeat exits.
 
 The paths can be overridden with `CINEMA_SEAT_WHISPER_MODEL` and
-`CINEMA_SEAT_WHISPER_SERVER`. Set `CINEMA_SEAT_LEARNING_ENABLED=0` to disable capture and
-inference without removing the files.
+`CINEMA_SEAT_WHISPER_SERVER`; `CINEMA_SEAT_WHISPER_VAD_MODEL` overrides the VAD path. Set
+`CINEMA_SEAT_LEARNING_ENABLED=0` to disable capture and inference without removing the files.
 
 Qwen paths can be overridden with `CINEMA_SEAT_QWEN_MODEL`, `CINEMA_SEAT_QWEN_SERVER` and
 `CINEMA_SEAT_LEARNING_DATA`. Set `CINEMA_SEAT_QWEN_ENABLED=0` to keep Whisper vocabulary

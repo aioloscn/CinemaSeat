@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { expandBilibiliVideoPages } from './electron/bilibili-video-config.mjs';
 import { CinemaLiveAudienceClient } from './electron/cinema-live-client.mjs';
 import {
   CinemaLearningService,
@@ -74,6 +75,7 @@ let videosConfigPath = bundledVideosConfigPath;
 let videosConfigWatcher = null;
 let videosConfigWatchTimer = null;
 let videosConfigRevision = 0;
+const bilibiliVideoPagesCache = new Map();
 let lastPlaybackState = null;
 let playbackStateSaveTimer = null;
 let persistenceSmokePosition = null;
@@ -109,6 +111,13 @@ function sendToMainWindow(channel, payload) {
   if (!contents || contents.isDestroyed()) return false;
   contents.send(channel, payload);
   return true;
+}
+
+function sendLearningStatus(status) {
+  sendToMainWindow('cinema:learning-status', status);
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const script = `window.cinemaPlayer?.applyLearningStatus?.(${JSON.stringify(status)});`;
+  void mainWindow.webContents.executeJavaScript(script).catch(() => {});
 }
 
 function normalizePlaybackState(value) {
@@ -193,10 +202,20 @@ function flushPlaybackStateSync() {
   }
 }
 
+async function loadExpandedVideosConfig() {
+  const config = JSON.parse(await readFile(videosConfigPath, 'utf8'));
+  return expandBilibiliVideoPages(config, {
+    cache: bilibiliVideoPagesCache,
+    onError: (error) => {
+      console.warn(`Bilibili 分 P 解析失败：${error?.message || error}`);
+    },
+  });
+}
+
 async function publishVideosConfig() {
   videosConfigRevision += 1;
   try {
-    const config = JSON.parse(await readFile(videosConfigPath, 'utf8'));
+    const config = await loadExpandedVideosConfig();
     if (!config || !Array.isArray(config.sources) || config.sources.length === 0) {
       throw new Error('videos.json 中没有可用的 sources');
     }
@@ -667,6 +686,25 @@ function handleElectronPlayerInput(event, input) {
   sendToMainWindow('cinema:player-key', key);
 }
 
+function dispatchLearningToggleShortcut() {
+  let prevented = false;
+  handleElectronPlayerInput({
+    preventDefault() {
+      prevented = true;
+    },
+  }, {
+    type: 'keyDown',
+    key: 'L',
+    code: 'KeyL',
+    control: true,
+    shift: true,
+    alt: false,
+    meta: false,
+    isAutoRepeat: false,
+  });
+  return prevented;
+}
+
 function sendScreenLightingFrame(image) {
   if (!screenLightingActive || !mainWindow || mainWindow.isDestroyed()) return;
   if (!image || image.isEmpty?.()) return;
@@ -839,9 +877,22 @@ async function serveStatic(request, response) {
     pathname = new URL(request.url || '/', 'http://127.0.0.1').pathname;
   } catch {}
   if (await serveConfiguredLocalVideo(request, response, pathname)) return;
-  const path = pathname === '/videos.json'
-    ? videosConfigPath
-    : resolveStaticPath(request.url || '/');
+  if (pathname === '/videos.json') {
+    try {
+      const config = await loadExpandedVideosConfig();
+      const body = Buffer.from(JSON.stringify(config));
+      response.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': body.length,
+        'Cache-Control': 'no-store',
+      });
+      response.end(request.method === 'HEAD' ? undefined : body);
+    } catch (error) {
+      writeTextResponse(response, 500, `videos.json 解析失败：${error?.message || error}`);
+    }
+    return;
+  }
+  const path = resolveStaticPath(request.url || '/');
   if (!path) {
     writeTextResponse(response, 404, 'Not found');
     return;
@@ -1147,6 +1198,11 @@ async function runSmokeTest(window) {
       const startupVolume = Number(state.player.volume);
       const startupRestoredPosition = Number(state.player.currentTime) || 0;
       const startupHouseTarget = state.houseLighting?.target;
+      if (learningSmokeTest) {
+        learningService?.setPlaybackAllowed(true);
+        dispatchLearningToggleShortcut();
+        await new Promise((resolveWait) => setTimeout(resolveWait, 250));
+      }
       await window.webContents.executeJavaScript('window.cinemaPlayer.play()');
       let activeState = state;
       for (let attempt = 0; attempt < 80; attempt++) {
@@ -1159,6 +1215,7 @@ async function runSmokeTest(window) {
           houseLighting: window.cinemaHouseLightStats || null,
         }))()`).catch(() => null);
         if (activeState?.player?.attached
+          && activeState.player.paused === false
           && activeState.player.readyState > 0
           && activeState.player.quality
           && activeState.player.frameReady
@@ -2282,35 +2339,17 @@ async function runSmokeTest(window) {
       };
       let learningShortcut = null;
       if (learningSmokeTest) {
-        const dispatchLearningToggle = () => {
-          let prevented = false;
-          handleElectronPlayerInput({
-            preventDefault() {
-              prevented = true;
-            },
-          }, {
-            type: 'keyDown',
-            key: 'L',
-            code: 'KeyL',
-            control: true,
-            shift: true,
-            alt: false,
-            meta: false,
-            isAutoRepeat: false,
-          });
-          return prevented;
-        };
         const before = learningService?.snapshot().active;
         const playbackBefore = await window.webContents.executeJavaScript(
           'window.cinemaPlayer.debugState().paused',
         );
-        const preventedOff = dispatchLearningToggle();
+        const preventedOff = dispatchLearningToggleShortcut();
         await new Promise((resolveWait) => setTimeout(resolveWait, 350));
         const off = learningService?.snapshot().active;
         const playbackOff = await window.webContents.executeJavaScript(
           'window.cinemaPlayer.debugState().paused',
         );
-        const preventedOn = dispatchLearningToggle();
+        const preventedOn = dispatchLearningToggleShortcut();
         await new Promise((resolveWait) => setTimeout(resolveWait, 350));
         const on = learningService?.snapshot().active;
         const playbackOn = await window.webContents.executeJavaScript(
@@ -2336,6 +2375,18 @@ async function runSmokeTest(window) {
           panelHidden: Boolean(document.querySelector('.learning-panel')?.hidden),
           cardCount: document.querySelectorAll('.learning-card').length,
           stats: window.cinemaLearningStats || null,
+          player: (() => {
+            const state = window.cinemaPlayer?.debugState?.() || {};
+            return {
+              learningCapture: Boolean(state.learningCapture),
+              learningTapActive: Boolean(state.learningTapActive),
+              learningSequence: Number(state.learningSequence) || 0,
+              learningEnabled: Boolean(state.learningEnabled),
+              learningActive: Boolean(state.learningActive),
+              paused: Boolean(state.paused),
+              attached: Boolean(state.attached),
+            };
+          })(),
         }))()`).catch(() => null),
       };
       const controls = { paused, muted, seekedTo };
@@ -2361,9 +2412,9 @@ async function runSmokeTest(window) {
         && (!learningSmokeTest || (
           learningSmoke.status?.available
           && learningSmoke.status?.active
-          && learningSmoke.status?.acceptedChunks > 0
-          && learningSmoke.status?.inferenceCount > 0
+          && learningSmoke.status?.vadEnabled
           && learningSmoke.ui?.statusHidden === false
+          && learningSmoke.ui?.player?.learningTapActive === true
           && learningShortcut?.preventedOff
           && learningShortcut?.off === false
           && learningShortcut?.preventedOn
@@ -2747,9 +2798,12 @@ ipcMain.on('cinema:snapshot-publish', (event, payload) => {
   audienceSnapshotRuntime?.server?.update(payload);
   const playback = payload?.playback;
   if (playback) {
+    const englishLearningAllowed = learningSmokeTest || playback.englishLearning === true;
+    learningService?.setPlaybackAllowed(englishLearningAllowed);
     learningService?.setPlaybackContext({
       title: playback.title,
       keywords: playback.keywords,
+      englishLearning: englishLearningAllowed,
       playbackId: playback.playbackId,
       platform: playback.platform,
       bvid: playback.bvid,
@@ -2757,6 +2811,8 @@ ipcMain.on('cinema:snapshot-publish', (event, payload) => {
       playKey: playback.playKey,
       localPath: playback.localPath,
     });
+  } else {
+    if (!learningSmokeTest) learningService?.setPlaybackAllowed(false);
   }
 });
 ipcMain.handle('cinema:audience-sync', async () => {
@@ -2798,11 +2854,10 @@ app.whenReady().then(async () => {
     enabled: learningConfig.enabled && (!smokeTest || learningSmokeTest),
     vocabularyPath: join(projectRoot, 'data', 'exam-vocabulary.json'),
     threads: 8,
-    onStatus: (status) => sendToMainWindow('cinema:learning-status', status),
+    onStatus: (status) => sendLearningStatus(status),
     onCue: (cue) => sendToMainWindow('cinema:learning-cue', cue),
   });
   await learningService.init();
-  if (learningSmokeTest) learningService.setActive(true);
   mainWindow = createMainWindow(url);
   startAudienceLiveClient();
   if (createShortcutRequested) {

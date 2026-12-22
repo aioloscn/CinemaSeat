@@ -163,9 +163,11 @@ export function acceptableWhisperSegments(result) {
   return result.segments.filter((segment) => {
     const noSpeech = Number(segment?.no_speech_prob);
     const logProbability = Number(segment?.avg_logprob);
-    if (Number.isFinite(noSpeech) && noSpeech >= 0.68) return false;
-    if (Number.isFinite(logProbability) && logProbability < -0.9) return false;
-    return String(segment?.text || '').trim().length > 0;
+    if (Number.isFinite(noSpeech) && noSpeech >= 0.55) return false;
+    if (Number.isFinite(logProbability) && logProbability < -0.75) return false;
+    const text = String(segment?.text || '').trim();
+    const spokenWords = text.match(/[A-Za-z]+(?:['’][A-Za-z]+)?/g) || [];
+    return spokenWords.length >= 2;
   });
 }
 
@@ -240,9 +242,22 @@ export function defaultLearningConfig({
     env.CINEMA_SEAT_WHISPER_SERVER
       || (existsSync(localServerPath) ? localServerPath : legacyServerPath),
   );
+  const localVadModelPath = join(
+    projectRoot,
+    '.local',
+    'models',
+    'whisper',
+    'ggml-silero-v5.1.2.bin',
+  );
+  const legacyVadModelPath = join(appDataRoot, 'models', 'ggml-silero-v5.1.2.bin');
+  const vadModelPath = resolve(
+    env.CINEMA_SEAT_WHISPER_VAD_MODEL
+      || (existsSync(localVadModelPath) ? localVadModelPath : legacyVadModelPath),
+  );
   return {
     modelPath,
     serverPath,
+    vadModelPath,
     enabled: env.CINEMA_SEAT_LEARNING_ENABLED !== '0',
   };
 }
@@ -262,6 +277,7 @@ export class CinemaLearningService {
   constructor({
     modelPath,
     serverPath,
+    vadModelPath = '',
     vocabularyPath,
     enabled = true,
     fetchImpl = globalThis.fetch,
@@ -273,6 +289,7 @@ export class CinemaLearningService {
   }) {
     this.modelPath = modelPath;
     this.serverPath = serverPath;
+    this.vadModelPath = vadModelPath;
     this.vocabularyPath = vocabularyPath;
     this.enabled = Boolean(enabled);
     this.fetchImpl = fetchImpl;
@@ -291,6 +308,7 @@ export class CinemaLearningService {
     this.threads = Math.max(1, Math.min(32, Math.trunc(Number(threads)) || 8));
     this.available = false;
     this.active = false;
+    this.playbackAllowed = false;
     this.state = 'starting';
     this.message = '本地生词识别准备中';
     this.vocabulary = null;
@@ -315,6 +333,7 @@ export class CinemaLearningService {
       available: this.available,
       enabled: this.enabled,
       active: this.active,
+      playbackAllowed: this.playbackAllowed,
       state: this.state,
       message: this.message,
       vocabularyEntries: vocabularyStatus(this.vocabulary),
@@ -326,6 +345,7 @@ export class CinemaLearningService {
       qwen: this.qwen?.snapshot() || this.qwenStatus,
       modelName: this.modelPath ? this.modelPath.split(/[\\/]/).at(-1) : '',
       serverName: this.serverPath ? this.serverPath.split(/[\\/]/).at(-1) : '',
+      vadEnabled: Boolean(this.vadModelPath && existsSync(this.vadModelPath)),
       updatedAtMs: Date.now(),
     };
   }
@@ -453,12 +473,20 @@ export class CinemaLearningService {
     }
     await this.qwen?.init();
     this.available = true;
-    return this.publishStatus('off', '按 Ctrl+Shift+L 开启生词识别');
+    return this.publishStatus(
+      'off',
+      this.playbackAllowed
+        ? '按 Ctrl+Shift+L 开启生词识别'
+        : '当前影片未启用英语学习',
+    );
   }
 
   setActive(active) {
     if (!this.available) return this.snapshot();
     const next = Boolean(active);
+    if (next && !this.playbackAllowed) {
+      return this.publishStatus('off', '当前影片未启用英语学习');
+    }
     if (next === this.active) return this.snapshot();
     this.active = next;
     this.generation += 1;
@@ -483,6 +511,29 @@ export class CinemaLearningService {
     return this.setActive(!this.active);
   }
 
+  setPlaybackAllowed(allowed) {
+    const next = Boolean(allowed);
+    if (next === this.playbackAllowed) return this.snapshot();
+    this.playbackAllowed = next;
+    if (!next) {
+      if (this.active) {
+        this.active = false;
+        this.generation += 1;
+        this.queue.length = 0;
+        this.qwen?.resetTranscriptWindow();
+        void this.qwen?.suspend();
+      }
+      return this.publishStatus('off', '当前影片未启用英语学习');
+    }
+    if (this.state === 'off') {
+      return this.publishStatus('off', '按 Ctrl+Shift+L 开启生词识别');
+    }
+    try {
+      this.onStatus?.(this.snapshot());
+    } catch {}
+    return this.snapshot();
+  }
+
   async ensureServer() {
     if (!this.available) throw new Error(this.message || '本地生词识别不可用');
     if (this.serverProcess && this.serverPort) return;
@@ -504,6 +555,18 @@ export class CinemaLearningService {
       '-l', 'en',
       '-nfa',
     ];
+    if (this.vadModelPath && existsSync(this.vadModelPath)) {
+      args.push(
+        '--vad',
+        '--vad-model', this.vadModelPath,
+        '--vad-threshold', '0.5',
+        '--vad-min-speech-duration-ms', '250',
+        '--vad-min-silence-duration-ms', '300',
+        '--vad-max-speech-duration-s', '8',
+        '--vad-speech-pad-ms', '150',
+        '--vad-samples-overlap', '0.2',
+      );
+    }
     const child = spawn(this.serverPath, args, {
       cwd: dirname(this.serverPath),
       windowsHide: true,
